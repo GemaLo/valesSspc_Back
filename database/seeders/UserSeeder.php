@@ -53,20 +53,7 @@ class UserSeeder extends Seeder
             'must_change_password' => '1',
             'password' => Hash::make('mB89l3x7')
         ]);
-        DB::table('users')->insert([
-            'numEmpleado' => '734463',
-            'firstName' => 'OSCAR EDUARDO',
-            'lastName' => 'GODINEZ',
-            'middleName' => 'MALFAVON',
-            'nivel' => 'N31',
-            'unidad' => '142',
-            'active' => '1',
-            'idType' => '3',
-            'origen' => 'SSPC',
-            'email' => 'oscar.godinez@sspc.gob.mx',
-            'must_change_password' => '0',
-            'password' => Hash::make('password')
-        ]);
+
         DB::table('users')->insert([
             'numEmpleado' => '734463',
             'firstName' => 'OSCAR EDUARDO',
