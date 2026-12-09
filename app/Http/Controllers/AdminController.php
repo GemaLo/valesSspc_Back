@@ -983,6 +983,10 @@ class AdminController extends Controller
     public function listarUsuarios()
     {
         try {
+            $usuariosProtegidos = [1, 2, 3];
+            $currentUserId = (int) (Auth::id() ?? 0);
+            $puedeVerProtegidos = in_array($currentUserId, $usuariosProtegidos, true);
+
             $usuarios = DB::connection('oracle_primary')
                 ->table('users as u')
                 ->leftJoin('typeUser as t', 't.idType', '=', 'u.idType')
@@ -1000,6 +1004,9 @@ class AdminController extends Controller
                     'u.origen',
                     't.typeuser as typeuser',
                 ])
+                ->when(!$puedeVerProtegidos, function ($query) use ($usuariosProtegidos) {
+                    $query->whereNotIn('u.id_user', $usuariosProtegidos);
+                })
                 ->orderBy('u.id_user', 'desc')
                 ->get();
 
@@ -1018,7 +1025,6 @@ class AdminController extends Controller
             ], 500);
         }
     }
-
     public function obtenerAniosReporte()
     {
         try {
