@@ -20,9 +20,61 @@ use PhpOffice\PhpSpreadsheet\IOFactory;
 use Yajra\DataTables\Facades\DataTables;
 use PhpOffice\PhpWord\TemplateProcessor;
 use Luecano\NumeroALetras\NumeroALetras;
+use Illuminate\Http\JsonResponse;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AdminController extends Controller
 {
+    private function resolverNombresUsuarios(array $idsUsuarios): array
+    {
+        $idsLimpios = collect($idsUsuarios)
+            ->filter(fn($id) => $id !== null && $id !== '')
+            ->map(fn($id) => (int) $id)
+            ->filter(fn($id) => $id > 0)
+            ->unique()
+            ->values()
+            ->all();
+
+        if (empty($idsLimpios)) {
+            return [];
+        }
+
+        $usuarios = DB::connection('oracle_primary')
+            ->table('users')
+            ->whereIn('ID_USER', $idsLimpios)
+            ->get();
+
+        // Respaldo por si en tu tabla la columna primaria en minúsculas es id_user
+        if ($usuarios->isEmpty()) {
+            $usuarios = DB::connection('oracle_primary')
+                ->table('users')
+                ->whereIn('id_user', $idsLimpios)
+                ->get();
+        }
+
+        $mapa = [];
+        foreach ($usuarios as $u) {
+            $idUsuario = (int) ($u->ID_USER ?? $u->id_user ?? 0);
+            if ($idUsuario <= 0) {
+                continue;
+            }
+
+            $partesNombre = array_filter(array_map('trim', [
+                $u->firstName ?? $u->firstname ?? $u->FIRSTNAME ?? '',
+                $u->lastName ?? $u->lastname ?? $u->LASTNAME ?? '',
+                $u->middleName ?? $u->middlename ?? $u->MIDDLENAME ?? '',
+            ]), fn($p) => $p !== '');
+
+            $nombreCompleto = preg_replace('/\s+/', ' ', implode(' ', $partesNombre));
+            if ($nombreCompleto === '') {
+                $nombreCompleto = trim((string) ($u->email ?? $u->EMAIL ?? "Usuario #{$idUsuario}"));
+            }
+
+            $mapa[$idUsuario] = $nombreCompleto;
+        }
+
+        return $mapa;
+    }
     public function obtenerRegistrosVales(Request $request)
     {
         try {
@@ -50,6 +102,7 @@ class AdminController extends Controller
                     'PENSION',
                     'IMPORTE',
                     'FECHAENTREGA',
+                    'ID_USER',
                     'CREATED_AT',
                     'UPDATED_AT',
                 ])
@@ -62,9 +115,28 @@ class AdminController extends Controller
 
             $registros = $query->orderBy('IDREGISTER', 'desc')->get();
 
+            $idsEntrega = $registros
+                ->map(fn($r) => $r->ID_USER ?? $r->id_user ?? null)
+                ->all();
+
+            $nombresUsuarios = $this->resolverNombresUsuarios($idsEntrega);
+
+            $data = $registros->map(function ($registro) use ($nombresUsuarios) {
+                $array = $registro->toArray();
+                $idUserEntrega = $registro->ID_USER ?? $registro->id_user ?? null;
+                $nombreEntrega = $idUserEntrega !== null
+                    ? ($nombresUsuarios[(int) $idUserEntrega] ?? "Usuario #{$idUserEntrega}")
+                    : null;
+
+                $array['ENTREGADO_POR'] = $nombreEntrega;
+                $array['entregado_por'] = $nombreEntrega;
+
+                return $array;
+            });
+
             return response()->json([
                 'status' => true,
-                'data' => $registros,
+                'data' => $data,
             ]);
         } catch (\Exception $e) {
             Log::error('Error en obtenerRegistrosVales: ' . $e->getMessage());
@@ -75,6 +147,8 @@ class AdminController extends Controller
             ], 500);
         }
     }
+
+
     public function actualizarEstatusVale(Request $request)
     {
         $request->validate([
@@ -88,6 +162,7 @@ class AdminController extends Controller
 
             $datosActualizar = [
                 'IDSTATUS' => $nuevoEstatus,
+                'ID_USER' => Auth::user()->id_user ?? Auth::user()->idUser ?? Auth::user()->ID_USER ?? null,
                 'UPDATED_AT' => now(),
             ];
 
@@ -1866,7 +1941,7 @@ class AdminController extends Controller
             ], 500);
         }
     }
-    
+
     private function consultarNombresDesdeOrigen(string $numEmpleado, string $origen)
     {
         $esGuardia = strtoupper($origen) === 'GN';
@@ -2084,414 +2159,439 @@ class AdminController extends Controller
         }
     }
     public function marcarDispersionReporte(Request $request)
-{
-    $validated = $request->validate([
-        'anio' => ['required', 'integer', 'min:2000', 'max:2100'],
-        'ids' => ['nullable', 'array'],
-        'ids.*' => ['integer'],
-        'estatus' => ['nullable', 'string'],
-        'enlace' => ['nullable', 'string'],
-        'origen' => ['nullable', 'string'],
-        'ur' => ['nullable', 'string'],
-        'fecha_inicio' => ['nullable', 'date'],
-        'fecha_fin' => ['nullable', 'date'],
-    ]);
+    {
+        $validated = $request->validate([
+            'anio' => ['required', 'integer', 'min:2000', 'max:2100'],
+            'ids' => ['nullable', 'array'],
+            'ids.*' => ['integer'],
+            'estatus' => ['nullable', 'string'],
+            'enlace' => ['nullable', 'string'],
+            'origen' => ['nullable', 'string'],
+            'ur' => ['nullable', 'string'],
+            'fecha_inicio' => ['nullable', 'date'],
+            'fecha_fin' => ['nullable', 'date'],
+        ]);
 
-    try {
-        $usuario = Auth::user();
-        $tipoUsuario = (int) ($usuario->idType ?? $usuario->idtype ?? $usuario->IDTYPE ?? 0);
-        $esAdministrador = $tipoUsuario === 1;
-        $origenUsuario = $esAdministrador ? 'TODOS' : $this->origenReporteDelUsuario();
+        try {
+            $usuario = Auth::user();
+            $tipoUsuario = (int) ($usuario->idType ?? $usuario->idtype ?? $usuario->IDTYPE ?? 0);
+            $esAdministrador = $tipoUsuario === 1;
+            $origenUsuario = $esAdministrador ? 'TODOS' : $this->origenReporteDelUsuario();
 
-        $queryRegistros = Register::query();
+            $queryRegistros = Register::query();
 
-        if (!$esAdministrador) {
-            $queryRegistros->whereRaw('UPPER(ORIGEN) = ?', [$origenUsuario]);
-        }
-
-        $this->filtrarRegistrosPorEnlace($queryRegistros);
-
-        $queryRegistros->whereRaw('EXTRACT(YEAR FROM CREATED_AT) = ?', [(int) $validated['anio']]);
-
-        if (!empty($validated['ids'])) {
-            $queryRegistros->whereIn('IDREGISTER', $validated['ids']);
-        } else {
-            if (!empty($validated['estatus'])) {
-                $queryRegistros->where('IDSTATUS', $validated['estatus']);
+            if (!$esAdministrador) {
+                $queryRegistros->whereRaw('UPPER(ORIGEN) = ?', [$origenUsuario]);
             }
 
-            if (!empty($validated['enlace'])) {
-                $queryRegistros->where('IDENLACE', trim((string) $validated['enlace']));
+            $this->filtrarRegistrosPorEnlace($queryRegistros);
+
+            $queryRegistros->whereRaw('EXTRACT(YEAR FROM CREATED_AT) = ?', [(int) $validated['anio']]);
+
+            if (!empty($validated['ids'])) {
+                $queryRegistros->whereIn('IDREGISTER', $validated['ids']);
+            } else {
+                if (!empty($validated['estatus'])) {
+                    $queryRegistros->where('IDSTATUS', $validated['estatus']);
+                }
+
+                if (!empty($validated['enlace'])) {
+                    $queryRegistros->where('IDENLACE', trim((string) $validated['enlace']));
+                }
+
+                if (!empty($validated['origen'])) {
+                    $queryRegistros->whereRaw('UPPER(TRIM(ORIGEN)) = ?', [strtoupper(trim((string) $validated['origen']))]);
+                }
+
+                if (!empty($validated['ur'])) {
+                    $queryRegistros->where('UR', trim((string) $validated['ur']));
+                }
+
+                if (!empty($validated['fecha_inicio'])) {
+                    $fechaInicio = \Carbon\Carbon::parse($validated['fecha_inicio'])->format('Y-m-d');
+                    $queryRegistros->whereRaw('"FECHAENTREGA" >= TO_DATE(?, \'YYYY-MM-DD\')', [$fechaInicio]);
+                }
+
+                if (!empty($validated['fecha_fin'])) {
+                    $fechaFinMasUno = \Carbon\Carbon::parse($validated['fecha_fin'])->addDay()->format('Y-m-d');
+                    $queryRegistros->whereRaw('"FECHAENTREGA" < TO_DATE(?, \'YYYY-MM-DD\')', [$fechaFinMasUno]);
+                }
             }
 
-            if (!empty($validated['origen'])) {
-                $queryRegistros->whereRaw('UPPER(TRIM(ORIGEN)) = ?', [strtoupper(trim((string) $validated['origen']))]);
+            $idsAfectados = (clone $queryRegistros)
+                ->get()
+                ->map(fn($fila) => $fila->IDREGISTER ?? $fila->idregister ?? null)
+                ->filter(fn($id) => $id !== null && $id !== '')
+                ->map(fn($id) => (int) $id)
+                ->unique()
+                ->values();
+
+            if ($idsAfectados->isEmpty()) {
+                return response()->json([
+                    'status' => true,
+                    'message' => 'No se encontraron registros para marcar como dispersados.',
+                    'actualizados' => 0,
+                    'tarjetasActualizadas' => 0,
+                ]);
             }
 
-            if (!empty($validated['ur'])) {
-                $queryRegistros->where('UR', trim((string) $validated['ur']));
-            }
+            $conexion = DB::connection('oracle_primary');
+            $ahora = now();
+            $tarjetasActualizadas = 0;
 
-            if (!empty($validated['fecha_inicio'])) {
-                $fechaInicio = \Carbon\Carbon::parse($validated['fecha_inicio'])->format('Y-m-d');
-                $queryRegistros->whereRaw('"FECHAENTREGA" >= TO_DATE(?, \'YYYY-MM-DD\')', [$fechaInicio]);
-            }
+            $conexion->transaction(function () use (
+                $conexion,
+                $idsAfectados,
+                $ahora,
+                &$tarjetasActualizadas
+            ) {
+                $idsArray = $idsAfectados->all();
 
-            if (!empty($validated['fecha_fin'])) {
-                $fechaFinMasUno = \Carbon\Carbon::parse($validated['fecha_fin'])->addDay()->format('Y-m-d');
-                $queryRegistros->whereRaw('"FECHAENTREGA" < TO_DATE(?, \'YYYY-MM-DD\')', [$fechaFinMasUno]);
-            }
-        }
+                $tarjetasActualizadas = $conexion
+                    ->table('CARDS')
+                    ->whereIn('IDREGISTER', $idsArray)
+                    ->update([
+                        'idStatus' => 5,
+                        'UPDATED_AT' => $ahora,
+                    ]);
 
-        $idsAfectados = (clone $queryRegistros)
-            ->get()
-            ->map(fn($fila) => $fila->IDREGISTER ?? $fila->idregister ?? null)
-            ->filter(fn($id) => $id !== null && $id !== '')
-            ->map(fn($id) => (int) $id)
-            ->unique()
-            ->values();
+                $conexion
+                    ->table('REGISTERS')
+                    ->whereIn('IDREGISTER', $idsArray)
+                    ->update([
+                        'IDSTATUS' => 5,
+                        'FECHADISPERSION' => $ahora,
+                        'UPDATED_AT' => $ahora,
+                    ]);
+            });
 
-        if ($idsAfectados->isEmpty()) {
             return response()->json([
                 'status' => true,
-                'message' => 'No se encontraron registros para marcar como dispersados.',
-                'actualizados' => 0,
-                'tarjetasActualizadas' => 0,
+                'message' => "Se marcaron {$idsAfectados->count()} registro(s) y {$tarjetasActualizadas} tarjeta(s) con estatus 5.",
+                'actualizados' => $idsAfectados->count(),
+                'tarjetasActualizadas' => $tarjetasActualizadas,
+                'fechaDispersion' => now('America/Mexico_City')->toIso8601String(),
             ]);
+        } catch (\Throwable $e) {
+            Log::error('Error al marcar dispersión en CARDS y REGISTERS: ' . $e->getMessage());
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Error al actualizar las tarjetas a estatus 5: ' . $e->getMessage(),
+            ], 500);
         }
-
-        $conexion = DB::connection('oracle_primary');
-        $ahora = now();
-        $tarjetasActualizadas = 0;
-
-        $conexion->transaction(function () use (
-            $conexion,
-            $idsAfectados,
-            $ahora,
-            &$tarjetasActualizadas
-        ) {
-            $idsArray = $idsAfectados->all();
-
-            $tarjetasActualizadas = $conexion
-                ->table('CARDS')
-                ->whereIn('IDREGISTER', $idsArray)
-                ->update([
-                    'idStatus' => 5,
-                    'UPDATED_AT' => $ahora,
-                ]);
-
-            $conexion
-                ->table('REGISTERS')
-                ->whereIn('IDREGISTER', $idsArray)
-                ->update([
-                    'IDSTATUS' => 5,
-                    'FECHADISPERSION' => $ahora,
-                    'UPDATED_AT' => $ahora,
-                ]);
-        });
-
-        return response()->json([
-            'status' => true,
-            'message' => "Se marcaron {$idsAfectados->count()} registro(s) y {$tarjetasActualizadas} tarjeta(s) con estatus 5.",
-            'actualizados' => $idsAfectados->count(),
-            'tarjetasActualizadas' => $tarjetasActualizadas,
-            'fechaDispersion' => now('America/Mexico_City')->toIso8601String(),
-        ]);
-    } catch (\Throwable $e) {
-        Log::error('Error al marcar dispersión en CARDS y REGISTERS: ' . $e->getMessage());
-
-        return response()->json([
-            'status' => false,
-            'message' => 'Error al actualizar las tarjetas a estatus 5: ' . $e->getMessage(),
-        ], 500);
     }
-}
 
-public function exportarReporteExcel(Request $request)
-{
-    @set_time_limit(180);
-    @ini_set('memory_limit', '512M');
+    public function exportarReporteExcel(Request $request)
+    {
+        @set_time_limit(180);
+        @ini_set('memory_limit', '512M');
 
-    $request->validate([
-        'anio' => ['required', 'integer', 'min:2000', 'max:2100'],
-        'estatus' => ['nullable', 'string'],
-        'enlace' => ['nullable', 'string'],
-        'origen' => ['nullable', 'string'],
-        'ur' => ['nullable', 'string'],
-        'fecha_inicio' => ['nullable', 'date'],
-        'fecha_fin' => ['nullable', 'date'],
-    ]);
+        $request->validate([
+            'anio' => ['required', 'integer', 'min:2000', 'max:2100'],
+            'estatus' => ['nullable', 'string'],
+            'enlace' => ['nullable', 'string'],
+            'origen' => ['nullable', 'string'],
+            'ur' => ['nullable', 'string'],
+            'fecha_inicio' => ['nullable', 'date'],
+            'fecha_fin' => ['nullable', 'date'],
+        ]);
 
-    try {
-        $anio = $request->input('anio');
-        $usuario = Auth::user();
-        $tipoUsuario = (int) ($usuario->idType ?? $usuario->idtype ?? $usuario->IDTYPE ?? 0);
-        $esAdministrador = $tipoUsuario === 1;
-        $origenUsuario = $esAdministrador ? 'TODOS' : $this->origenReporteDelUsuario();
+        try {
+            $anio = $request->input('anio');
+            $usuario = Auth::user();
+            $tipoUsuario = (int) ($usuario->idType ?? $usuario->idtype ?? $usuario->IDTYPE ?? 0);
+            $esAdministrador = $tipoUsuario === 1;
+            $origenUsuario = $esAdministrador ? 'TODOS' : $this->origenReporteDelUsuario();
 
-        $registrosQuery = Register::query();
+            $registrosQuery = Register::query();
 
-        if (!$esAdministrador) {
-            $registrosQuery->whereRaw('UPPER(ORIGEN) = ?', [$origenUsuario]);
-        }
+            if (!$esAdministrador) {
+                $registrosQuery->whereRaw('UPPER(ORIGEN) = ?', [$origenUsuario]);
+            }
 
-        $this->filtrarRegistrosPorEnlace($registrosQuery);
+            $this->filtrarRegistrosPorEnlace($registrosQuery);
 
-        $registrosQuery->whereRaw('EXTRACT(YEAR FROM CREATED_AT) = ?', [(int) $anio]);
+            $registrosQuery->whereRaw('EXTRACT(YEAR FROM CREATED_AT) = ?', [(int) $anio]);
 
-        if ($request->filled('estatus')) {
-            $registrosQuery->where('IDSTATUS', $request->input('estatus'));
-        }
+            if ($request->filled('estatus')) {
+                $registrosQuery->where('IDSTATUS', $request->input('estatus'));
+            }
 
-        if ($request->filled('enlace')) {
-            $registrosQuery->where('IDENLACE', trim($request->input('enlace')));
-        }
+            if ($request->filled('enlace')) {
+                $registrosQuery->where('IDENLACE', trim($request->input('enlace')));
+            }
 
-        if ($request->filled('origen')) {
-            $registrosQuery->whereRaw('UPPER(TRIM(ORIGEN)) = ?', [strtoupper(trim($request->input('origen')))]);
-        }
+            if ($request->filled('origen')) {
+                $registrosQuery->whereRaw('UPPER(TRIM(ORIGEN)) = ?', [strtoupper(trim($request->input('origen')))]);
+            }
 
-        if ($request->filled('ur')) {
-            $registrosQuery->where('UR', trim($request->input('ur')));
-        }
+            if ($request->filled('ur')) {
+                $registrosQuery->where('UR', trim($request->input('ur')));
+            }
 
-        if ($request->filled('fecha_inicio')) {
-            $fechaInicio = \Carbon\Carbon::parse($request->input('fecha_inicio'))->format('Y-m-d');
-            $registrosQuery->whereRaw('"FECHAENTREGA" >= TO_DATE(?, \'YYYY-MM-DD\')', [$fechaInicio]);
-        }
+            if ($request->filled('fecha_inicio')) {
+                $fechaInicio = \Carbon\Carbon::parse($request->input('fecha_inicio'))->format('Y-m-d');
+                $registrosQuery->whereRaw('"FECHAENTREGA" >= TO_DATE(?, \'YYYY-MM-DD\')', [$fechaInicio]);
+            }
 
-        if ($request->filled('fecha_fin')) {
-            $fechaFinMasUno = \Carbon\Carbon::parse($request->input('fecha_fin'))->addDay()->format('Y-m-d');
-            $registrosQuery->whereRaw('"FECHAENTREGA" < TO_DATE(?, \'YYYY-MM-DD\')', [$fechaFinMasUno]);
-        }
+            if ($request->filled('fecha_fin')) {
+                $fechaFinMasUno = \Carbon\Carbon::parse($request->input('fecha_fin'))->addDay()->format('Y-m-d');
+                $registrosQuery->whereRaw('"FECHAENTREGA" < TO_DATE(?, \'YYYY-MM-DD\')', [$fechaFinMasUno]);
+            }
 
-        $registros = $registrosQuery
-            ->orderBy('IDREGISTER', 'desc')
-            ->get();
-
-        // Precargar pensiones en bloque (evita N+1)
-        $numerosEmpleado = $registros
-            ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
-            ->filter()
-            ->unique()
-            ->values();
-
-        $pensionesPorEmpleado = [];
-        foreach ($numerosEmpleado->chunk(900) as $lote) {
-            $pensionesRows = DB::connection('oracle_primary')
-                ->table('pensiones')
-                ->whereIn('NUMEMPLEADO', $lote->all())
+            $registros = $registrosQuery
+                ->orderBy('IDREGISTER', 'desc')
                 ->get();
 
-            foreach ($pensionesRows as $p) {
-                $numEmp = trim((string)($p->NUMEMPLEADO ?? $p->numempleado ?? ''));
-                $nombrePen = $p->NOMBREPENSIONADO ?? $p->nombrepensionado ?? $p->NOMBRE_PENSIONADO ?? null;
-                if ($numEmp !== '' && $nombrePen) {
-                    $pensionesPorEmpleado[$numEmp][] = $nombrePen;
-                }
-            }
-        }
+            // Precargar pensiones en bloque (evita N+1)
+            $numerosEmpleado = $registros
+                ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
+                ->filter()
+                ->unique()
+                ->values();
 
-        // Precargar nombres por origen en bloque (evita N+1)
-        $numsSC = $registros
-            ->filter(fn($r) => strtoupper(trim((string)($r->ORIGEN ?? $r->origen ?? 'SC'))) !== 'GN')
-            ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
-            ->filter()
-            ->unique()
-            ->values();
+            $pensionesPorEmpleado = [];
+            foreach ($numerosEmpleado->chunk(900) as $lote) {
+                $pensionesRows = DB::connection('oracle_primary')
+                    ->table('pensiones')
+                    ->whereIn('NUMEMPLEADO', $lote->all())
+                    ->get();
 
-        $numsGN = $registros
-            ->filter(fn($r) => strtoupper(trim((string)($r->ORIGEN ?? $r->origen ?? 'SC'))) === 'GN')
-            ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
-            ->filter()
-            ->unique()
-            ->values();
-
-        $nombresPorOrigen = ['SC' => [], 'GN' => []];
-
-        if ($numsSC->isNotEmpty()) {
-            try {
-                foreach ($numsSC->chunk(900) as $lote) {
-                    $rowsSC = DB::connection('oracle_secondary')
-                        ->table('EMPLEADOS_PRESTACIONES')
-                        ->whereIn('NUM_EMPLEADO', $lote->all())
-                        ->get();
-
-                    foreach ($rowsSC as $emp) {
-                        $clave = trim((string)($emp->num_empleado ?? $emp->NUM_EMPLEADO ?? ''));
-                        if ($clave !== '') {
-                            $nombresPorOrigen['SC'][$clave] = [
-                                'nombre' => $emp->nombre ?? $emp->NOMBRE ?? '',
-                                'apellido_paterno' => $emp->apellido_paterno ?? $emp->APELLIDO_PATERNO ?? '',
-                                'apellido_materno' => $emp->apellido_materno ?? $emp->APELLIDO_MATERNO ?? '',
-                            ];
-                        }
+                foreach ($pensionesRows as $p) {
+                    $numEmp = trim((string)($p->NUMEMPLEADO ?? $p->numempleado ?? ''));
+                    $nombrePen = $p->NOMBREPENSIONADO ?? $p->nombrepensionado ?? $p->NOMBRE_PENSIONADO ?? null;
+                    if ($numEmp !== '' && $nombrePen) {
+                        $pensionesPorEmpleado[$numEmp][] = $nombrePen;
                     }
                 }
-            } catch (\Throwable $e) {
-                Log::warning('No se pudieron precargar nombres de SC: ' . $e->getMessage());
             }
-        }
 
-        if ($numsGN->isNotEmpty()) {
-            try {
-                foreach ($numsGN->chunk(900) as $lote) {
-                    try {
-                        $rowsGN = DB::connection('gnnomina')
-                            ->table('EMPLEADOS_PRESTACIONES_GN')
+            // Precargar nombres por origen en bloque (evita N+1)
+            $numsSC = $registros
+                ->filter(fn($r) => strtoupper(trim((string)($r->ORIGEN ?? $r->origen ?? 'SC'))) !== 'GN')
+                ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
+                ->filter()
+                ->unique()
+                ->values();
+
+            $numsGN = $registros
+                ->filter(fn($r) => strtoupper(trim((string)($r->ORIGEN ?? $r->origen ?? 'SC'))) === 'GN')
+                ->map(fn($r) => trim((string)($r->NUMEMPLEADO ?? $r->numempleado ?? '')))
+                ->filter()
+                ->unique()
+                ->values();
+
+            $nombresPorOrigen = ['SC' => [], 'GN' => []];
+
+            if ($numsSC->isNotEmpty()) {
+                try {
+                    foreach ($numsSC->chunk(900) as $lote) {
+                        $rowsSC = DB::connection('oracle_secondary')
+                            ->table('EMPLEADOS_PRESTACIONES')
                             ->whereIn('NUM_EMPLEADO', $lote->all())
                             ->get();
-                    } catch (\Throwable $e) {
-                        $rowsGN = DB::connection('gnnomina')
-                            ->table('EMPLEADOS_PRESTACIONESGN')
-                            ->whereIn('NUM_EMPLEADO', $lote->all())
-                            ->get();
-                    }
 
-                    foreach ($rowsGN as $emp) {
-                        $clave = trim((string)($emp->num_empleado ?? $emp->NUM_EMPLEADO ?? ''));
-                        if ($clave !== '') {
-                            $nombresPorOrigen['GN'][$clave] = [
-                                'nombre' => $emp->nombre ?? $emp->NOMBRE ?? '',
-                                'apellido_paterno' => $emp->apellido_paterno ?? $emp->APELLIDO_PATERNO ?? '',
-                                'apellido_materno' => $emp->apellido_materno ?? $emp->APELLIDO_MATERNO ?? '',
-                            ];
+                        foreach ($rowsSC as $emp) {
+                            $clave = trim((string)($emp->num_empleado ?? $emp->NUM_EMPLEADO ?? ''));
+                            if ($clave !== '') {
+                                $nombresPorOrigen['SC'][$clave] = [
+                                    'nombre' => $emp->nombre ?? $emp->NOMBRE ?? '',
+                                    'apellido_paterno' => $emp->apellido_paterno ?? $emp->APELLIDO_PATERNO ?? '',
+                                    'apellido_materno' => $emp->apellido_materno ?? $emp->APELLIDO_MATERNO ?? '',
+                                ];
+                            }
                         }
                     }
+                } catch (\Throwable $e) {
+                    Log::warning('No se pudieron precargar nombres de SC: ' . $e->getMessage());
                 }
-            } catch (\Throwable $e) {
-                Log::warning('No se pudieron precargar nombres de GN: ' . $e->getMessage());
-            }
-        }
-
-        $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
-        $sheet = $spreadsheet->getActiveSheet();
-
-        $headers = [
-            'ID de registro',
-            'Número de empleado',
-            'Apellido Paterno',
-            'Apellido Materno',
-            'Nombre(s)',
-            'Nombre Completo',
-            'Nombre Recortado (21 car.)',
-            'UR',
-            'RFC',
-            'CURP',
-            'NSS',
-            'Nivel',
-            'Enlace',
-            'Cuenta asignada',
-            'Estatus',
-            'Fecha de registro',
-        ];
-
-        if ($esAdministrador) {
-            $headers[] = 'Origen del registro';
-        }
-        $headers[] = 'Pensión alimenticia';
-        $headers[] = 'Fecha y hora de entrega';
-        $headers[] = 'Fecha y hora de dispersión';
-
-        $sheet->fromArray([$headers], NULL, 'A1');
-
-        $rowNum = 2;
-        foreach ($registros as $registro) {
-            $numEmpleado = trim((string)($registro->NUMEMPLEADO ?? $registro->numempleado ?? ''));
-            $origenReg = strtoupper(trim((string)($registro->ORIGEN ?? $registro->origen ?? 'SC')));
-            $grupoOrigen = $origenReg === 'GN' ? 'GN' : 'SC';
-
-            $nombreDatos = $nombresPorOrigen[$grupoOrigen][$numEmpleado] ?? [
-                'nombre' => '',
-                'apellido_paterno' => '',
-                'apellido_materno' => '',
-            ];
-
-            $nombres = trim($nombreDatos['nombre'] ?? '');
-            $paterno = trim($nombreDatos['apellido_paterno'] ?? '');
-            $materno = trim($nombreDatos['apellido_materno'] ?? '');
-
-            $nombreCompletoTotal = trim("{$paterno} {$materno} {$nombres}");
-            if ($nombreCompletoTotal === '') {
-                $nombreCompletoTotal = trim((string)($registro->NOMBRECOMPLETO ?? $registro->nombrecompleto ?? ''));
             }
 
-            $nombreRecortado21 = mb_substr($nombreCompletoTotal, 0, 21);
+            if ($numsGN->isNotEmpty()) {
+                try {
+                    foreach ($numsGN->chunk(900) as $lote) {
+                        try {
+                            $rowsGN = DB::connection('gnnomina')
+                                ->table('EMPLEADOS_PRESTACIONES_GN')
+                                ->whereIn('NUM_EMPLEADO', $lote->all())
+                                ->get();
+                        } catch (\Throwable $e) {
+                            $rowsGN = DB::connection('gnnomina')
+                                ->table('EMPLEADOS_PRESTACIONESGN')
+                                ->whereIn('NUM_EMPLEADO', $lote->all())
+                                ->get();
+                        }
 
-            $estatusVal = (string)($registro->IDSTATUS ?? $registro->idstatus ?? '');
-            $estatusNombre = match ($estatusVal) {
-                '1' => 'Pendiente',
-                '2' => 'Entregada',
-                '3' => 'Sustituida',
-                '4' => 'Cancelada',
-                '5' => 'Dispersada',
-                default => $estatusVal ?: '—'
-            };
+                        foreach ($rowsGN as $emp) {
+                            $clave = trim((string)($emp->num_empleado ?? $emp->NUM_EMPLEADO ?? ''));
+                            if ($clave !== '') {
+                                $nombresPorOrigen['GN'][$clave] = [
+                                    'nombre' => $emp->nombre ?? $emp->NOMBRE ?? '',
+                                    'apellido_paterno' => $emp->apellido_paterno ?? $emp->APELLIDO_PATERNO ?? '',
+                                    'apellido_materno' => $emp->apellido_materno ?? $emp->APELLIDO_MATERNO ?? '',
+                                ];
+                            }
+                        }
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning('No se pudieron precargar nombres de GN: ' . $e->getMessage());
+                }
+            }
 
-            $fechaReg = $registro->CREATED_AT ?? $registro->created_at ?? '';
-            $fechaFormat = $fechaReg ? date('d/m/Y', strtotime($fechaReg)) : '—';
+            $spreadsheet = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+            $sheet = $spreadsheet->getActiveSheet();
 
-            $fechaEntregaReg = $registro->FECHAENTREGA ?? $registro->fechaentrega ?? '';
-            $fechaEntregaFormat = $fechaEntregaReg
-                ? \Carbon\Carbon::parse($fechaEntregaReg)->timezone('America/Mexico_City')->format('d/m/Y H:i:s')
-                : '—';
-
-            $fechaDispersionRaw = $registro->FECHADISPERSION ?? $registro->fechadispersion ?? '';
-            $fechaDispersionFormat = $fechaDispersionRaw
-                ? \Carbon\Carbon::parse($fechaDispersionRaw)->timezone('America/Mexico_City')->format('d/m/Y H:i:s')
-                : '—';
-
-            $listaPensiones = $pensionesPorEmpleado[$numEmpleado] ?? [];
-            $pensionStr = !empty($listaPensiones) ? implode(', ', $listaPensiones) : 'N/A';
-
-            $rowData = [
-                $registro->IDREGISTER ?? $registro->idregister ?? '',
-                $numEmpleado,
-                $paterno,
-                $materno,
-                $nombres,
-                $nombreCompletoTotal,
-                $nombreRecortado21,
-                $registro->UR ?? $registro->ur ?? '',
-                $registro->RFC ?? $registro->rfc ?? '',
-                $registro->CURP ?? $registro->curp ?? '',
-                $registro->NSS ?? $registro->nss ?? '',
-                $registro->NIVEL ?? $registro->nivel ?? '',
-                $registro->IDENLACE ?? $registro->idenlace ?? '',
-                $registro->CUENTAINICIAL ?? $registro->cuentainicial ?? '',
-                $estatusNombre,
-                $fechaFormat,
+            $headers = [
+                'ID de registro',
+                'Número de empleado',
+                'Apellido Paterno',
+                'Apellido Materno',
+                'Nombre(s)',
+                'Nombre Completo',
+                'Nombre Recortado (21 car.)',
+                'UR',
+                'RFC',
+                'CURP',
+                'NSS',
+                'Nivel',
+                'Enlace',
+                'Cuenta asignada',
+                'Estatus',
+                'Fecha de registro',
             ];
 
             if ($esAdministrador) {
-                $origenTexto = $origenReg === 'SC' ? 'Sector Central (SSPC)' : ($origenReg === 'GN' ? 'Guardia Nacional' : $origenReg);
-                $rowData[] = $origenTexto;
+                $headers[] = 'Origen del registro';
             }
-            $rowData[] = $pensionStr;
-            $rowData[] = $fechaEntregaFormat;
-            $rowData[] = $fechaDispersionFormat;
+            $headers[] = 'Pensión alimenticia';
+            $headers[] = 'Fecha y hora de entrega';
+            $headers[] = 'Fecha y hora de dispersión';
 
-            $sheet->fromArray([$rowData], NULL, 'A' . $rowNum);
-            $rowNum++;
+            $sheet->fromArray([$headers], NULL, 'A1');
+
+            $rowNum = 2;
+            foreach ($registros as $registro) {
+                $numEmpleado = trim((string)($registro->NUMEMPLEADO ?? $registro->numempleado ?? ''));
+                $origenReg = strtoupper(trim((string)($registro->ORIGEN ?? $registro->origen ?? 'SC')));
+                $grupoOrigen = $origenReg === 'GN' ? 'GN' : 'SC';
+
+                $nombreDatos = $nombresPorOrigen[$grupoOrigen][$numEmpleado] ?? [
+                    'nombre' => '',
+                    'apellido_paterno' => '',
+                    'apellido_materno' => '',
+                ];
+
+                $nombres = trim($nombreDatos['nombre'] ?? '');
+                $paterno = trim($nombreDatos['apellido_paterno'] ?? '');
+                $materno = trim($nombreDatos['apellido_materno'] ?? '');
+
+                $nombreCompletoTotal = trim("{$paterno} {$materno} {$nombres}");
+                if ($nombreCompletoTotal === '') {
+                    $nombreCompletoTotal = trim((string)($registro->NOMBRECOMPLETO ?? $registro->nombrecompleto ?? ''));
+                }
+
+                $nombreRecortado21 = mb_substr($nombreCompletoTotal, 0, 21);
+
+                $estatusVal = (string)($registro->IDSTATUS ?? $registro->idstatus ?? '');
+                $estatusNombre = match ($estatusVal) {
+                    '1' => 'Pendiente',
+                    '2' => 'Entregada',
+                    '3' => 'Sustituida',
+                    '4' => 'Cancelada',
+                    '5' => 'Dispersada',
+                    default => $estatusVal ?: '—'
+                };
+
+                $fechaReg = $registro->CREATED_AT ?? $registro->created_at ?? '';
+                $fechaFormat = $fechaReg ? date('d/m/Y', strtotime($fechaReg)) : '—';
+
+                $fechaEntregaReg = $registro->FECHAENTREGA ?? $registro->fechaentrega ?? '';
+                $fechaEntregaFormat = $fechaEntregaReg
+                    ? \Carbon\Carbon::parse($fechaEntregaReg)->timezone('America/Mexico_City')->format('d/m/Y H:i:s')
+                    : '—';
+
+                $fechaDispersionRaw = $registro->FECHADISPERSION ?? $registro->fechadispersion ?? '';
+                $fechaDispersionFormat = $fechaDispersionRaw
+                    ? \Carbon\Carbon::parse($fechaDispersionRaw)->timezone('America/Mexico_City')->format('d/m/Y H:i:s')
+                    : '—';
+
+                $listaPensiones = $pensionesPorEmpleado[$numEmpleado] ?? [];
+                $pensionStr = !empty($listaPensiones) ? implode(', ', $listaPensiones) : 'N/A';
+
+                $rowData = [
+                    $registro->IDREGISTER ?? $registro->idregister ?? '',
+                    $numEmpleado,
+                    $paterno,
+                    $materno,
+                    $nombres,
+                    $nombreCompletoTotal,
+                    $nombreRecortado21,
+                    $registro->UR ?? $registro->ur ?? '',
+                    $registro->RFC ?? $registro->rfc ?? '',
+                    $registro->CURP ?? $registro->curp ?? '',
+                    $registro->NSS ?? $registro->nss ?? '',
+                    $registro->NIVEL ?? $registro->nivel ?? '',
+                    $registro->IDENLACE ?? $registro->idenlace ?? '',
+                    $registro->CUENTAINICIAL ?? $registro->cuentainicial ?? '',
+                    $estatusNombre,
+                    $fechaFormat,
+                ];
+
+                if ($esAdministrador) {
+                    $origenTexto = $origenReg === 'SC' ? 'Sector Central (SSPC)' : ($origenReg === 'GN' ? 'Guardia Nacional' : $origenReg);
+                    $rowData[] = $origenTexto;
+                }
+                $rowData[] = $pensionStr;
+                $rowData[] = $fechaEntregaFormat;
+                $rowData[] = $fechaDispersionFormat;
+
+                $sheet->fromArray([$rowData], NULL, 'A' . $rowNum);
+                $rowNum++;
+            }
+
+            $fileName = "reporte_empleados_{$anio}.xlsx";
+            $tempDir = storage_path('app/public');
+            if (!is_dir($tempDir)) {
+                @mkdir($tempDir, 0775, true);
+            }
+            $tempFile = $tempDir . DIRECTORY_SEPARATOR . $fileName;
+
+            $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
+            $writer->save($tempFile);
+
+            return response()->download($tempFile)->deleteFileAfterSend(true);
+        } catch (\Throwable $e) {
+            Log::error('Error al exportar reporte Excel con columnas adicionales: ' . $e->getMessage());
+            return response()->json([
+                'status' => false,
+                'message' => 'Error al generar el archivo Excel: ' . $e->getMessage(),
+            ], 500);
         }
-
-        $fileName = "reporte_empleados_{$anio}.xlsx";
-        $tempDir = storage_path('app/public');
-        if (!is_dir($tempDir)) {
-            @mkdir($tempDir, 0775, true);
-        }
-        $tempFile = $tempDir . DIRECTORY_SEPARATOR . $fileName;
-
-        $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
-        $writer->save($tempFile);
-
-        return response()->download($tempFile)->deleteFileAfterSend(true);
-    } catch (\Throwable $e) {
-        Log::error('Error al exportar reporte Excel con columnas adicionales: ' . $e->getMessage());
-        return response()->json([
-            'status' => false,
-            'message' => 'Error al generar el archivo Excel: ' . $e->getMessage(),
-        ], 500);
     }
-}
+    public function reciboNominaPorEmpleado(Request $request): StreamedResponse|JsonResponse
+    {
+        $validated = $request->validate([
+            'numeroEmpleado' => ['required', 'regex:/^[A-Za-z0-9_-]+$/'],
+        ]);
+
+        $numeroEmpleado = $validated['numeroEmpleado'];
+        $rutaArchivo = "{$numeroEmpleado}.pdf";
+
+        if (!Storage::disk('recibos')->exists($rutaArchivo)) {
+            return response()->json([
+                'status'  => false,
+                'message' => "No se encontró el recibo de nómina para el empleado {$numeroEmpleado}.",
+            ], 404);
+        }
+
+        return Storage::disk('recibos')->response(
+            $rutaArchivo,
+            "recibo-nomina-{$numeroEmpleado}.pdf",
+            [
+                'Content-Type'        => 'application/pdf',
+                'Content-Disposition' => "inline; filename=\"recibo-nomina-{$numeroEmpleado}.pdf\"",
+            ]
+        );
+    }
 }

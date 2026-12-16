@@ -73,5 +73,6 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/tarjetas/upload', [CardsController::class, 'upload']);
     Route::get('/gestor/tarjetas/por-anio', [CardsController::class, 'obtenerTarjetasPorAnio']);
     Route::post('/admin/reportes/marcar-dispersion', [AdminController::class, 'marcarDispersionReporte']);
+    Route::get('/lineamientos/recibo-nomina', [AdminController::class, 'reciboNominaPorEmpleado']);
 });
 Route::middleware('auth:sanctum')->post('/change-password', [LoginController::class, 'changePassword']);

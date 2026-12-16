@@ -77,6 +77,14 @@ return [
             'throw' => false,
             'report' => false,
         ],
+        'recibos' => [
+            'driver' => 'local',
+            'root' => storage_path('app/recibos'),
+            'url' => rtrim(env('APP_URL', 'http://localhost'), '/').'/storage',
+            'visibility' => 'public',
+            'throw' => false,
+            'report' => false,
+        ],
 
     ],
 
@@ -95,6 +103,7 @@ return [
         public_path('storage') => storage_path('app/public'),
         public_path('documentos') => storage_path('app/documentos'),
         public_path('actas') => storage_path('app/actas'),
+        public_path('recibos') => storage_path('app/recibos'),
     ],
 
 ];
