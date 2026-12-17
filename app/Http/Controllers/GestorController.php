@@ -350,10 +350,10 @@ class GestorController extends Controller
             ], 400);
         }
 
-        if (count($empleados) > 5000) {
+        if (count($empleados) > 15000) {
             return response()->json([
                 'status' => false,
-                'message' => 'El archivo supera el límite de 5,000 registros por carga.',
+                'message' => 'El archivo supera el límite de 15,000 registros por carga.',
             ], 422);
         }
 
