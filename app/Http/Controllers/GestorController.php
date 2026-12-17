@@ -333,7 +333,6 @@ class GestorController extends Controller
 
             return response()->json([
                 'status' => false,
-                // Mostramos el mensaje exacto de Oracle para identificar la columna o restricción exacta
                 'message' => 'Error de Oracle: ' . $e->getMessage(),
             ], 500);
         }

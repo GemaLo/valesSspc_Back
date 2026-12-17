@@ -286,126 +286,157 @@ class AdminController extends Controller
     }
 
     public function cargarTarjetas(Request $request)
-    {
-        $request->validate([
-            'archivo' => 'required|file|mimes:csv,txt,xlsx,xls|max:5120',
-            'importe' => ['required', 'numeric', 'min:0.01'],
-        ]);
+{
+    $request->validate([
+        'archivo' => 'required|file|mimes:csv,txt,xlsx,xls|max:102400',
+        'importe' => ['required', 'numeric', 'min:0.01'],
+    ]);
 
-        $importe = $request->input('importe');
-        $file = $request->file('archivo');
-        $extension = strtolower($file->getClientOriginalExtension());
-        $filas = [];
+    $importe = $request->input('importe');
+    $file = $request->file('archivo');
+    $extension = strtolower($file->getClientOriginalExtension());
+    $filas = [];
 
-        try {
-            if (in_array($extension, ['csv', 'txt'], true)) {
-                $path = $file->getRealPath();
-                $contenido = file_get_contents($path);
-                $delimitador = substr_count($contenido, ';') > substr_count($contenido, ',')
-                    ? ';'
-                    : ',';
+    $limpiarTexto = function ($valor): ?string {
+        if ($valor === null) {
+            return null;
+        }
 
-                $handle = fopen($path, 'r');
+        $limpio = preg_replace('/[\s\x{00A0}]+/u', '', (string) $valor);
+        $limpio = strtoupper(trim((string) $limpio));
 
-                if ($handle === false) {
-                    throw new \RuntimeException('No se pudo leer el archivo.');
-                }
+        return $limpio !== '' ? $limpio : null;
+    };
 
-                $numeroFila = 0;
+    try {
+        if (in_array($extension, ['csv', 'txt'], true)) {
+            $path = $file->getRealPath();
+            $contenido = file_get_contents($path);
+            $delimitador = substr_count($contenido, ';') > substr_count($contenido, ',')
+                ? ';'
+                : ',';
 
-                while (($data = fgetcsv($handle, 0, $delimitador)) !== false) {
-                    if ($numeroFila++ === 0) {
-                        continue;
-                    }
+            $handle = fopen($path, 'r');
 
-                    $filas[] = [
-                        'cuenta' => isset($data[1]) ? trim((string) $data[1]) : null,
-                        'rfc' => isset($data[3]) ? strtoupper(trim((string) $data[3])) : null,
-                        'curp' => isset($data[4]) ? strtoupper(trim((string) $data[4])) : null,
-                    ];
-                }
-
-                fclose($handle);
-            } else {
-                $spreadsheet = IOFactory::load($file->getRealPath());
-                $hoja = $spreadsheet->getActiveSheet();
-
-                foreach ($hoja->toArray(null, true, true, false) as $indice => $row) {
-                    if ($indice === 0) {
-                        continue;
-                    }
-
-                    $filas[] = [
-                        'cuenta' => isset($row[1]) ? trim((string) $row[1]) : null,
-                        'rfc' => isset($row[3]) ? strtoupper(trim((string) $row[3])) : null,
-                        'curp' => isset($row[4]) ? strtoupper(trim((string) $row[4])) : null,
-                    ];
-                }
+            if ($handle === false) {
+                throw new \RuntimeException('No se pudo leer el archivo.');
             }
 
-            $actualizados = 0;
-            $noEncontrados = 0;
+            $numeroFila = 0;
 
-            DB::connection('oracle_primary')->transaction(function () use (
-                $filas,
-                $importe,
-                &$actualizados,
-                &$noEncontrados
-            ) {
-                foreach ($filas as $fila) {
-                    $cuenta = $fila['cuenta'];
-                    $rfc = $fila['rfc'];
-                    $curp = $fila['curp'];
-
-                    if (!$rfc && !$curp) {
-                        continue;
-                    }
-
-                    $consulta = DB::connection('oracle_primary')
-                        ->table('registers')
-                        ->where(function ($query) use ($rfc, $curp) {
-                            if ($rfc) {
-                                $query->orWhereRaw('UPPER(RFC) = ?', [$rfc]);
-                            }
-
-                            if ($curp) {
-                                $query->orWhereRaw('UPPER(CURP) = ?', [$curp]);
-                            }
-                        });
-
-                    $datosAActualizar = [
-                        'IMPORTE' => $importe,
-                    ];
-
-                    if (!empty($cuenta)) {
-                        $datosAActualizar['CUENTAINICIAL'] = $cuenta;
-                    }
-
-                    $afectados = $consulta->update($datosAActualizar);
-
-                    if ($afectados > 0) {
-                        $actualizados++;
-                    } else {
-                        $noEncontrados++;
-                    }
+            while (($data = fgetcsv($handle, 0, $delimitador)) !== false) {
+                if ($numeroFila++ === 0) {
+                    continue;
                 }
-            });
 
-            return response()->json([
-                'status' => true,
-                'message' => "Carga exitosa. Registros actualizados: {$actualizados}. No encontrados en registros: {$noEncontrados}.",
-                'actualizados' => $actualizados,
-                'noEncontrados' => $noEncontrados,
-            ]);
-        } catch (\Throwable $e) {
-            Log::error('Error al actualizar tarjetas e importe en Oracle: ' . $e->getMessage());
+                $cuenta = isset($data[0]) ? trim((string) $data[0]) : null;
+                $rfc    = isset($data[2]) ? $limpiarTexto($data[2]) : null;
+                $curp   = isset($data[3]) ? $limpiarTexto($data[3]) : null;
 
-            return response()->json([
-                'status' => false,
-                'message' => 'Error al procesar el archivo: ' . $e->getMessage(),
-            ], 500);
+                if (!$rfc && !$curp) {
+                    continue;
+                }
+
+                $filas[] = [
+                    'cuenta' => $cuenta !== '' ? $cuenta : null,
+                    'rfc'    => $rfc,
+                    'curp'   => $curp,
+                ];
+            }
+
+            fclose($handle);
+        } else {
+            $spreadsheet = IOFactory::load($file->getRealPath());
+            $hoja = $spreadsheet->getActiveSheet();
+
+            foreach ($hoja->toArray(null, true, true, false) as $indice => $row) {
+                if ($indice === 0) {
+                    continue;
+                }
+
+                $cuenta = isset($row[0]) ? trim((string) $row[0]) : null;
+                $rfc    = isset($row[2]) ? $limpiarTexto($row[2]) : null;
+                $curp   = isset($row[3]) ? $limpiarTexto($row[3]) : null;
+
+                if (!$rfc && !$curp) {
+                    continue;
+                }
+
+                $filas[] = [
+                    'cuenta' => $cuenta !== '' ? $cuenta : null,
+                    'rfc'    => $rfc,
+                    'curp'   => $curp,
+                ];
+            }
         }
+
+        $actualizados = 0;
+        $noEncontrados = 0;
+
+        DB::connection('oracle_primary')->transaction(function () use (
+            $filas,
+            $importe,
+            &$actualizados,
+            &$noEncontrados
+        ) {
+            foreach ($filas as $fila) {
+                $cuenta = $fila['cuenta'];
+                $rfc    = $fila['rfc'];
+                $curp   = $fila['curp'];
+
+                $consulta = DB::connection('oracle_primary')
+                    ->table('registers')
+                    ->where(function ($query) use ($rfc, $curp) {
+                        $tieneCondicion = false;
+
+                        if ($rfc) {
+                            $query->whereRaw('UPPER(TRIM(RFC)) = ?', [$rfc]);
+                            $tieneCondicion = true;
+                        }
+
+                        if ($curp) {
+                            if ($tieneCondicion) {
+                                $query->orWhereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
+                            } else {
+                                $query->whereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
+                            }
+                        }
+                    });
+
+                $datosAActualizar = [
+                    'IMPORTE' => $importe,
+                ];
+
+                if (!empty($cuenta)) {
+                    $datosAActualizar['CUENTAINICIAL'] = $cuenta;
+                }
+
+                $afectados = $consulta->update($datosAActualizar);
+
+                if ($afectados > 0) {
+                    $actualizados++;
+                } else {
+                    $noEncontrados++;
+                }
+            }
+        });
+
+        return response()->json([
+            'status' => true,
+            'message' => "Carga exitosa. Registros actualizados: {$actualizados}. No encontrados en registros: {$noEncontrados}.",
+            'actualizados' => $actualizados,
+            'noEncontrados' => $noEncontrados,
+        ]);
+    } catch (\Throwable $e) {
+        Log::error('Error al actualizar tarjetas e importe en Oracle: ' . $e->getMessage());
+
+        return response()->json([
+            'status' => false,
+            'message' => 'Error al procesar el archivo: ' . $e->getMessage(),
+        ], 500);
     }
+}
+
 
     public function cargarPensiones(Request $request)
     {
