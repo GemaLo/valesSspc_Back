@@ -534,25 +534,41 @@ public function cargarTarjetas(Request $request)
                         'numEmpleado' => isset($data[0]) ? trim((string) $data[0]) : null,
                         'rfcPensionada' => isset($data[3]) ? strtoupper(trim((string) $data[3])) : null,
                         'curpPensionada' => isset($data[4]) ? strtoupper(trim((string) $data[4])) : null,
-                        'cuenta' => isset($data[6]) ? trim((string) $data[6]) : null,
+                        'cuenta' => isset($data[6])
+                            ? $this->normalizarDecimal((string) $data[6], $delimitador)
+                            : null,
                     ];
                 }
 
                 fclose($handle);
             } else {
-                $spreadsheet = \PhpOffice\PhpSpreadsheet\IOFactory::load($file->getRealPath());
+                $spreadsheet = IOFactory::load($file->getRealPath());
                 $hoja = $spreadsheet->getActiveSheet();
+                $highestRow = $hoja->getHighestRow();
 
-                foreach ($hoja->toArray(null, true, true, false) as $indice => $row) {
-                    if ($indice === 0) {
-                        continue;
-                    }
+                for ($rowIndex = 2; $rowIndex <= $highestRow; $rowIndex++) {
+                    $numEmpleado = $hoja->getCell("A{$rowIndex}")->getFormattedValue();
+                    $rfcPensionada = $hoja->getCell("D{$rowIndex}")->getFormattedValue();
+                    $curpPensionada = $hoja->getCell("E{$rowIndex}")->getFormattedValue();
+
+                    $cellCuenta = $hoja->getCell("G{$rowIndex}");
+                    $rawCuenta = $cellCuenta->getDataType() === DataType::TYPE_NUMERIC
+                        ? $cellCuenta->getValue()
+                        : $cellCuenta->getFormattedValue();
 
                     $filas[] = [
-                        'numEmpleado' => isset($row[0]) ? trim((string) $row[0]) : null,
-                        'rfcPensionada' => isset($row[3]) ? strtoupper(trim((string) $row[3])) : null,
-                        'curpPensionada' => isset($row[4]) ? strtoupper(trim((string) $row[4])) : null,
-                        'cuenta' => isset($row[6]) ? trim((string) $row[6]) : null,
+                        'numEmpleado' => $numEmpleado !== null && trim((string) $numEmpleado) !== ''
+                            ? trim((string) $numEmpleado)
+                            : null,
+                        'rfcPensionada' => $rfcPensionada !== null && trim((string) $rfcPensionada) !== ''
+                            ? strtoupper(trim((string) $rfcPensionada))
+                            : null,
+                        'curpPensionada' => $curpPensionada !== null && trim((string) $curpPensionada) !== ''
+                            ? strtoupper(trim((string) $curpPensionada))
+                            : null,
+                        'cuenta' => $rawCuenta !== null && trim((string) $rawCuenta) !== ''
+                            ? $this->normalizarDecimal((string) $rawCuenta, ',')
+                            : null,
                     ];
                 }
             }
@@ -571,7 +587,7 @@ public function cargarTarjetas(Request $request)
                     $curpPensionada = $fila['curpPensionada'];
                     $cuenta = $fila['cuenta'];
 
-                    if (!$cuenta || (!$numEmpleado && !$rfcPensionada && !$curpPensionada)) {
+                    if ($cuenta === null || $cuenta === '' || (!$numEmpleado && !$rfcPensionada && !$curpPensionada)) {
                         continue;
                     }
 
@@ -590,7 +606,7 @@ public function cargarTarjetas(Request $request)
                         });
 
                     $afectados = $consulta->update([
-                        'cuenta' => $cuenta,
+                        'CUENTA' => $cuenta,
                     ]);
 
                     if ($afectados > 0) {
@@ -615,6 +631,110 @@ public function cargarTarjetas(Request $request)
                 'message' => 'Error al procesar el archivo de pensiones: ' . $e->getMessage(),
             ], 500);
         }
+    }
+
+    public function guardarPensionados(Request $request)
+    {
+        $validated = $request->validate([
+            'pensionados' => 'required|array|min:1',
+            'pensionados.*.numEmpleado' => 'required|string|max:50',
+            'pensionados.*.nomEmpleado' => 'nullable|string|max:255',
+            'pensionados.*.nombrePensionado' => 'required|string|max:255',
+            'pensionados.*.curp' => 'nullable|string|max:18',
+            'pensionados.*.rfc' => 'nullable|string|max:13',
+            'pensionados.*.porcentaje' => 'required|numeric|decimal:0,4|min:0|max:100',
+        ]);
+
+        $guardados = 0;
+
+        try {
+            DB::connection('oracle_primary')->transaction(function () use ($validated, &$guardados) {
+                foreach ($validated['pensionados'] as $pensionado) {
+                    $numEmpleado = trim((string) $pensionado['numEmpleado']);
+                    $curp = isset($pensionado['curp']) ? strtoupper(trim((string) $pensionado['curp'])) : null;
+                    $rfc = isset($pensionado['rfc']) ? strtoupper(trim((string) $pensionado['rfc'])) : null;
+                    $porcentaje = round((float) $pensionado['porcentaje'], 4);
+
+                    $payload = [
+                        'NUMEMPLEADO' => $numEmpleado,
+                        'NOMBRE_PENSIONADO' => trim((string) $pensionado['nombrePensionado']),
+                        'CURP_PENSIONADA' => $curp ?: null,
+                        'RFC_PENSIONADA' => $rfc ?: null,
+                        'PORCENTAJE' => $porcentaje,
+                    ];
+
+                    if (!empty($pensionado['nomEmpleado'])) {
+                        $payload['NOMBRE_EMPLEADO'] = trim((string) $pensionado['nomEmpleado']);
+                    }
+
+                    $existe = DB::connection('oracle_primary')
+                        ->table('pensiones')
+                        ->where('NUMEMPLEADO', $numEmpleado)
+                        ->when($curp, fn ($q) => $q->whereRaw('UPPER(CURP_PENSIONADA) = ?', [$curp]))
+                        ->when(!$curp && $rfc, fn ($q) => $q->whereRaw('UPPER(RFC_PENSIONADA) = ?', [$rfc]))
+                        ->exists();
+
+                    if ($existe) {
+                        DB::connection('oracle_primary')
+                            ->table('pensiones')
+                            ->where('NUMEMPLEADO', $numEmpleado)
+                            ->when($curp, fn ($q) => $q->whereRaw('UPPER(CURP_PENSIONADA) = ?', [$curp]))
+                            ->when(!$curp && $rfc, fn ($q) => $q->whereRaw('UPPER(RFC_PENSIONADA) = ?', [$rfc]))
+                            ->update($payload);
+                    } else {
+                        DB::connection('oracle_primary')
+                            ->table('pensiones')
+                            ->insert($payload);
+                    }
+
+                    $guardados++;
+                }
+            });
+
+            return response()->json([
+                'status' => true,
+                'message' => "Pensionados guardados correctamente: {$guardados}.",
+                'guardados' => $guardados,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Error al guardar pensionados en Oracle: ' . $e->getMessage());
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Error al guardar pensionados: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    private function normalizarDecimal(string $valor, string $delimitadorCsv): ?string
+    {
+        $limpio = trim($valor);
+        if ($limpio === '') {
+            return null;
+        }
+
+        $limpio = preg_replace('/\s+/', '', $limpio);
+
+        if (preg_match('/^[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+$/', $limpio)) {
+            $limpio = str_replace(',', '.', $limpio);
+            $floatVal = (float) $limpio;
+            return rtrim(rtrim(sprintf('%.10F', $floatVal), '0'), '.');
+        }
+
+        if (preg_match('/^[+-]?\d{1,3}(?:\.\d{3})*,\d+$/', $limpio)) {
+            $limpio = str_replace('.', '', $limpio);
+            return str_replace(',', '.', $limpio);
+        }
+
+        if (preg_match('/^[+-]?\d{1,3}(?:,\d{3})*\.\d+$/', $limpio)) {
+            return str_replace(',', '', $limpio);
+        }
+
+        if ($delimitadorCsv === ';' && preg_match('/^[+-]?\d+,\d+$/', $limpio)) {
+            return str_replace(',', '.', $limpio);
+        }
+
+        return $limpio;
     }
 
     public function descargarFormatos($idRegister)
