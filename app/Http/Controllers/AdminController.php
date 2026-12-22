@@ -23,10 +23,13 @@ use Luecano\NumeroALetras\NumeroALetras;
 use Illuminate\Http\JsonResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 use PhpOffice\PhpSpreadsheet\Reader\IReadFilter;
+use App\Traits\LogsMovements;
 
 
 class AdminController extends Controller
 {
+    use LogsMovements;
+
     private function resolverNombresUsuarios(array $idsUsuarios): array
     {
         $idsLimpios = collect($idsUsuarios)
@@ -46,7 +49,6 @@ class AdminController extends Controller
             ->whereIn('ID_USER', $idsLimpios)
             ->get();
 
-        // Respaldo por si en tu tabla la columna primaria en minúsculas es id_user
         if ($usuarios->isEmpty()) {
             $usuarios = DB::connection('oracle_primary')
                 ->table('users')
@@ -188,6 +190,8 @@ class AdminController extends Controller
                 ], 404);
             }
 
+            $this->registrarMovimiento("Actualizó estatus de vale a {$nuevoEstatus}", $idRegister);
+
             return response()->json([
                 'status' => true,
                 'message' => 'Estatus actualizado correctamente.',
@@ -273,6 +277,7 @@ class AdminController extends Controller
                     'message' => 'No se encontraron registros válidos para procesar.'
                 ], 400);
             }
+            $this->registrarMovimiento('Cargó tarjetas (uploadTarjetas): ' . count($tarjetasInsertadas) . ' registros');
 
             return response()->json([
                 'status' => true,
@@ -288,182 +293,131 @@ class AdminController extends Controller
     }
 
     private function crearFiltroBloque(int $startRow, int $endRow, array $columnasPermitidas = []): IReadFilter
-{
-    return new class($startRow, $endRow, $columnasPermitidas) implements IReadFilter {
-        public function __construct(
-            private readonly int $startRow,
-            private readonly int $endRow,
-            private readonly array $columnasPermitidas,
-        ) {}
+    {
+        return new class($startRow, $endRow, $columnasPermitidas) implements IReadFilter {
+            public function __construct(
+                private readonly int $startRow,
+                private readonly int $endRow,
+                private readonly array $columnasPermitidas,
+            ) {}
 
-        public function readCell(string $columnAddress, int $row, string $worksheetName = ''): bool
-        {
-            if (!empty($this->columnasPermitidas) && !in_array($columnAddress, $this->columnasPermitidas, true)) {
-                return false;
+            public function readCell(string $columnAddress, int $row, string $worksheetName = ''): bool
+            {
+                if (!empty($this->columnasPermitidas) && !in_array($columnAddress, $this->columnasPermitidas, true)) {
+                    return false;
+                }
+
+                return $row === 1 || ($row >= $this->startRow && $row <= $this->endRow);
+            }
+        };
+    }
+
+    public function cargarTarjetas(Request $request)
+    {
+        $request->validate([
+            'archivo' => 'required|file|mimes:csv,txt,xlsx,xls|max:102400',
+            'importe' => ['required', 'numeric', 'min:0.01'],
+        ]);
+
+        $importe = $request->input('importe');
+        $file = $request->file('archivo');
+        $extension = strtolower($file->getClientOriginalExtension());
+        $chunkSize = 1000;
+
+        $limpiarTexto = function ($valor): ?string {
+            if ($valor === null) {
+                return null;
             }
 
-            return $row === 1 || ($row >= $this->startRow && $row <= $this->endRow);
-        }
-    };
-}
+            $limpio = preg_replace('/[\s\x{00A0}]+/u', '', (string) $valor);
+            $limpio = strtoupper(trim((string) $limpio));
 
-public function cargarTarjetas(Request $request)
-{
-    $request->validate([
-        'archivo' => 'required|file|mimes:csv,txt,xlsx,xls|max:102400',
-        'importe' => ['required', 'numeric', 'min:0.01'],
-    ]);
+            return $limpio !== '' ? $limpio : null;
+        };
 
-    $importe = $request->input('importe');
-    $file = $request->file('archivo');
-    $extension = strtolower($file->getClientOriginalExtension());
-    $chunkSize = 1000;
+        $actualizados = 0;
+        $noEncontrados = 0;
 
-    $limpiarTexto = function ($valor): ?string {
-        if ($valor === null) {
-            return null;
-        }
+        $procesarLote = function (array $lote) use ($importe, &$actualizados, &$noEncontrados): void {
+            if ($lote === []) {
+                return;
+            }
 
-        $limpio = preg_replace('/[\s\x{00A0}]+/u', '', (string) $valor);
-        $limpio = strtoupper(trim((string) $limpio));
+            DB::connection('oracle_primary')->transaction(function () use (
+                $lote,
+                $importe,
+                &$actualizados,
+                &$noEncontrados
+            ) {
+                foreach ($lote as $fila) {
+                    $cuenta = $fila['cuenta'];
+                    $rfc    = $fila['rfc'];
+                    $curp   = $fila['curp'];
 
-        return $limpio !== '' ? $limpio : null;
-    };
+                    $consulta = DB::connection('oracle_primary')
+                        ->table('registers')
+                        ->where(function ($query) use ($rfc, $curp) {
+                            $tieneCondicion = false;
 
-    $actualizados = 0;
-    $noEncontrados = 0;
-
-    $procesarLote = function (array $lote) use ($importe, &$actualizados, &$noEncontrados): void {
-        if ($lote === []) {
-            return;
-        }
-
-        DB::connection('oracle_primary')->transaction(function () use (
-            $lote,
-            $importe,
-            &$actualizados,
-            &$noEncontrados
-        ) {
-            foreach ($lote as $fila) {
-                $cuenta = $fila['cuenta'];
-                $rfc    = $fila['rfc'];
-                $curp   = $fila['curp'];
-
-                $consulta = DB::connection('oracle_primary')
-                    ->table('registers')
-                    ->where(function ($query) use ($rfc, $curp) {
-                        $tieneCondicion = false;
-
-                        if ($rfc) {
-                            $query->whereRaw('UPPER(TRIM(RFC)) = ?', [$rfc]);
-                            $tieneCondicion = true;
-                        }
-
-                        if ($curp) {
-                            if ($tieneCondicion) {
-                                $query->orWhereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
-                            } else {
-                                $query->whereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
+                            if ($rfc) {
+                                $query->whereRaw('UPPER(TRIM(RFC)) = ?', [$rfc]);
+                                $tieneCondicion = true;
                             }
-                        }
-                    });
 
-                $datosAActualizar = [
-                    'IMPORTE' => $importe,
-                ];
+                            if ($curp) {
+                                if ($tieneCondicion) {
+                                    $query->orWhereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
+                                } else {
+                                    $query->whereRaw('UPPER(TRIM(CURP)) = ?', [$curp]);
+                                }
+                            }
+                        });
 
-                if (!empty($cuenta)) {
-                    $datosAActualizar['CUENTAINICIAL'] = $cuenta;
+                    $datosAActualizar = [
+                        'IMPORTE' => $importe,
+                    ];
+
+                    if (!empty($cuenta)) {
+                        $datosAActualizar['CUENTAINICIAL'] = $cuenta;
+                    }
+
+                    $afectados = $consulta->update($datosAActualizar);
+
+                    if ($afectados > 0) {
+                        $actualizados++;
+                    } else {
+                        $noEncontrados++;
+                    }
+                }
+            });
+        };
+
+        try {
+            if (in_array($extension, ['csv', 'txt'], true)) {
+                $path = $file->getRealPath();
+                $contenido = file_get_contents($path);
+                $delimitador = substr_count($contenido, ';') > substr_count($contenido, ',')
+                    ? ';'
+                    : ',';
+                unset($contenido);
+
+                $handle = fopen($path, 'r');
+
+                if ($handle === false) {
+                    throw new \RuntimeException('No se pudo leer el archivo.');
                 }
 
-                $afectados = $consulta->update($datosAActualizar);
-
-                if ($afectados > 0) {
-                    $actualizados++;
-                } else {
-                    $noEncontrados++;
-                }
-            }
-        });
-    };
-
-    try {
-        if (in_array($extension, ['csv', 'txt'], true)) {
-            $path = $file->getRealPath();
-            $contenido = file_get_contents($path);
-            $delimitador = substr_count($contenido, ';') > substr_count($contenido, ',')
-                ? ';'
-                : ',';
-            unset($contenido);
-
-            $handle = fopen($path, 'r');
-
-            if ($handle === false) {
-                throw new \RuntimeException('No se pudo leer el archivo.');
-            }
-
-            $numeroFila = 0;
-            $lote = [];
-
-            while (($data = fgetcsv($handle, 0, $delimitador)) !== false) {
-                if ($numeroFila++ === 0) {
-                    continue;
-                }
-
-                $cuenta = isset($data[0]) ? trim((string) $data[0]) : null;
-                $rfc    = isset($data[2]) ? $limpiarTexto($data[2]) : null;
-                $curp   = isset($data[3]) ? $limpiarTexto($data[3]) : null;
-
-                if (!$rfc && !$curp) {
-                    continue;
-                }
-
-                $lote[] = [
-                    'cuenta' => $cuenta !== '' ? $cuenta : null,
-                    'rfc'    => $rfc,
-                    'curp'   => $curp,
-                ];
-
-                if (count($lote) === $chunkSize) {
-                    $procesarLote($lote);
-                    $lote = [];
-                }
-            }
-
-            if ($lote !== []) {
-                $procesarLote($lote);
-                $lote = [];
-            }
-
-            fclose($handle);
-        } else {
-            $path = $file->getRealPath();
-
-            $readerBase = IOFactory::createReaderForFile($path);
-            $readerBase->setReadDataOnly(true);
-            $infoHojas = $readerBase->listWorksheetInfo($path);
-            $totalRows = (int) ($infoHojas[0]['totalRows'] ?? 0);
-            unset($readerBase, $infoHojas);
-
-            for ($startRow = 2; $startRow <= $totalRows; $startRow += $chunkSize) {
-                $endRow = min($startRow + $chunkSize - 1, $totalRows);
-
-                $reader = IOFactory::createReaderForFile($path);
-                $reader->setReadDataOnly(true);
-                $reader->setReadFilter($this->crearFiltroBloque($startRow, $endRow, ['A', 'C', 'D']));
-
-                $spreadsheet = $reader->load($path);
-                $hoja = $spreadsheet->getActiveSheet();
+                $numeroFila = 0;
                 $lote = [];
 
-                for ($row = $startRow; $row <= $endRow; $row++) {
-                    $cuentaRaw = $hoja->getCell("A{$row}")->getValue();
-                    $rfcRaw    = $hoja->getCell("C{$row}")->getValue();
-                    $curpRaw   = $hoja->getCell("D{$row}")->getValue();
+                while (($data = fgetcsv($handle, 0, $delimitador)) !== false) {
+                    if ($numeroFila++ === 0) {
+                        continue;
+                    }
 
-                    $cuenta = $cuentaRaw !== null ? trim((string) $cuentaRaw) : null;
-                    $rfc    = $limpiarTexto($rfcRaw);
-                    $curp   = $limpiarTexto($curpRaw);
+                    $cuenta = isset($data[0]) ? trim((string) $data[0]) : null;
+                    $rfc    = isset($data[2]) ? $limpiarTexto($data[2]) : null;
+                    $curp   = isset($data[3]) ? $limpiarTexto($data[3]) : null;
 
                     if (!$rfc && !$curp) {
                         continue;
@@ -474,30 +428,81 @@ public function cargarTarjetas(Request $request)
                         'rfc'    => $rfc,
                         'curp'   => $curp,
                     ];
+
+                    if (count($lote) === $chunkSize) {
+                        $procesarLote($lote);
+                        $lote = [];
+                    }
                 }
 
-                $procesarLote($lote);
+                if ($lote !== []) {
+                    $procesarLote($lote);
+                    $lote = [];
+                }
 
-                $spreadsheet->disconnectWorksheets();
-                unset($spreadsheet, $hoja, $reader, $lote);
+                fclose($handle);
+            } else {
+                $path = $file->getRealPath();
+
+                $readerBase = IOFactory::createReaderForFile($path);
+                $readerBase->setReadDataOnly(true);
+                $infoHojas = $readerBase->listWorksheetInfo($path);
+                $totalRows = (int) ($infoHojas[0]['totalRows'] ?? 0);
+                unset($readerBase, $infoHojas);
+
+                for ($startRow = 2; $startRow <= $totalRows; $startRow += $chunkSize) {
+                    $endRow = min($startRow + $chunkSize - 1, $totalRows);
+
+                    $reader = IOFactory::createReaderForFile($path);
+                    $reader->setReadDataOnly(true);
+                    $reader->setReadFilter($this->crearFiltroBloque($startRow, $endRow, ['A', 'C', 'D']));
+
+                    $spreadsheet = $reader->load($path);
+                    $hoja = $spreadsheet->getActiveSheet();
+                    $lote = [];
+
+                    for ($row = $startRow; $row <= $endRow; $row++) {
+                        $cuentaRaw = $hoja->getCell("A{$row}")->getValue();
+                        $rfcRaw    = $hoja->getCell("C{$row}")->getValue();
+                        $curpRaw   = $hoja->getCell("D{$row}")->getValue();
+
+                        $cuenta = $cuentaRaw !== null ? trim((string) $cuentaRaw) : null;
+                        $rfc    = $limpiarTexto($rfcRaw);
+                        $curp   = $limpiarTexto($curpRaw);
+
+                        if (!$rfc && !$curp) {
+                            continue;
+                        }
+
+                        $lote[] = [
+                            'cuenta' => $cuenta !== '' ? $cuenta : null,
+                            'rfc'    => $rfc,
+                            'curp'   => $curp,
+                        ];
+                    }
+
+                    $procesarLote($lote);
+
+                    $spreadsheet->disconnectWorksheets();
+                    unset($spreadsheet, $hoja, $reader, $lote);
+                }
             }
+            $this->registrarMovimiento("Carga masiva de tarjetas e importe (actualizados: {$actualizados}, no encontrados: {$noEncontrados})");
+            return response()->json([
+                'status' => true,
+                'message' => "Carga exitosa. Registros actualizados: {$actualizados}. No encontrados en registros: {$noEncontrados}.",
+                'actualizados' => $actualizados,
+                'noEncontrados' => $noEncontrados,
+            ]);
+        } catch (\Throwable $e) {
+            Log::error('Error al actualizar tarjetas e importe en Oracle: ' . $e->getMessage());
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Error al procesar el archivo: ' . $e->getMessage(),
+            ], 500);
         }
-
-        return response()->json([
-            'status' => true,
-            'message' => "Carga exitosa. Registros actualizados: {$actualizados}. No encontrados en registros: {$noEncontrados}.",
-            'actualizados' => $actualizados,
-            'noEncontrados' => $noEncontrados,
-        ]);
-    } catch (\Throwable $e) {
-        Log::error('Error al actualizar tarjetas e importe en Oracle: ' . $e->getMessage());
-
-        return response()->json([
-            'status' => false,
-            'message' => 'Error al procesar el archivo: ' . $e->getMessage(),
-        ], 500);
     }
-}
 
     public function cargarPensiones(Request $request)
     {
@@ -534,41 +539,25 @@ public function cargarTarjetas(Request $request)
                         'numEmpleado' => isset($data[0]) ? trim((string) $data[0]) : null,
                         'rfcPensionada' => isset($data[3]) ? strtoupper(trim((string) $data[3])) : null,
                         'curpPensionada' => isset($data[4]) ? strtoupper(trim((string) $data[4])) : null,
-                        'cuenta' => isset($data[6])
-                            ? $this->normalizarDecimal((string) $data[6], $delimitador)
-                            : null,
+                        'cuenta' => isset($data[6]) ? trim((string) $data[6]) : null,
                     ];
                 }
 
                 fclose($handle);
             } else {
-                $spreadsheet = IOFactory::load($file->getRealPath());
+                $spreadsheet = \PhpOffice\PhpSpreadsheet\IOFactory::load($file->getRealPath());
                 $hoja = $spreadsheet->getActiveSheet();
-                $highestRow = $hoja->getHighestRow();
 
-                for ($rowIndex = 2; $rowIndex <= $highestRow; $rowIndex++) {
-                    $numEmpleado = $hoja->getCell("A{$rowIndex}")->getFormattedValue();
-                    $rfcPensionada = $hoja->getCell("D{$rowIndex}")->getFormattedValue();
-                    $curpPensionada = $hoja->getCell("E{$rowIndex}")->getFormattedValue();
-
-                    $cellCuenta = $hoja->getCell("G{$rowIndex}");
-                    $rawCuenta = $cellCuenta->getDataType() === DataType::TYPE_NUMERIC
-                        ? $cellCuenta->getValue()
-                        : $cellCuenta->getFormattedValue();
+                foreach ($hoja->toArray(null, true, true, false) as $indice => $row) {
+                    if ($indice === 0) {
+                        continue;
+                    }
 
                     $filas[] = [
-                        'numEmpleado' => $numEmpleado !== null && trim((string) $numEmpleado) !== ''
-                            ? trim((string) $numEmpleado)
-                            : null,
-                        'rfcPensionada' => $rfcPensionada !== null && trim((string) $rfcPensionada) !== ''
-                            ? strtoupper(trim((string) $rfcPensionada))
-                            : null,
-                        'curpPensionada' => $curpPensionada !== null && trim((string) $curpPensionada) !== ''
-                            ? strtoupper(trim((string) $curpPensionada))
-                            : null,
-                        'cuenta' => $rawCuenta !== null && trim((string) $rawCuenta) !== ''
-                            ? $this->normalizarDecimal((string) $rawCuenta, ',')
-                            : null,
+                        'numEmpleado' => isset($row[0]) ? trim((string) $row[0]) : null,
+                        'rfcPensionada' => isset($row[3]) ? strtoupper(trim((string) $row[3])) : null,
+                        'curpPensionada' => isset($row[4]) ? strtoupper(trim((string) $row[4])) : null,
+                        'cuenta' => isset($row[6]) ? trim((string) $row[6]) : null,
                     ];
                 }
             }
@@ -587,7 +576,7 @@ public function cargarTarjetas(Request $request)
                     $curpPensionada = $fila['curpPensionada'];
                     $cuenta = $fila['cuenta'];
 
-                    if ($cuenta === null || $cuenta === '' || (!$numEmpleado && !$rfcPensionada && !$curpPensionada)) {
+                    if (!$cuenta || (!$numEmpleado && !$rfcPensionada && !$curpPensionada)) {
                         continue;
                     }
 
@@ -606,7 +595,7 @@ public function cargarTarjetas(Request $request)
                         });
 
                     $afectados = $consulta->update([
-                        'CUENTA' => $cuenta,
+                        'cuenta' => $cuenta,
                     ]);
 
                     if ($afectados > 0) {
@@ -616,6 +605,8 @@ public function cargarTarjetas(Request $request)
                     }
                 }
             });
+
+            $this->registrarMovimiento("Carga de cuentas de pensiones (actualizados: {$actualizados}, no encontrados: {$noEncontrados})");
 
             return response()->json([
                 'status' => true,
@@ -633,227 +624,121 @@ public function cargarTarjetas(Request $request)
         }
     }
 
-    public function guardarPensionados(Request $request)
+    public function descargarFormatos($idRegister)
     {
-        $validated = $request->validate([
-            'pensionados' => 'required|array|min:1',
-            'pensionados.*.numEmpleado' => 'required|string|max:50',
-            'pensionados.*.nomEmpleado' => 'nullable|string|max:255',
-            'pensionados.*.nombrePensionado' => 'required|string|max:255',
-            'pensionados.*.curp' => 'nullable|string|max:18',
-            'pensionados.*.rfc' => 'nullable|string|max:13',
-            'pensionados.*.porcentaje' => 'required|numeric|decimal:0,4|min:0|max:100',
-        ]);
-
-        $guardados = 0;
+        if (!$idRegister || $idRegister === 'undefined') {
+            return response()->json([
+                'status' => false,
+                'message' => 'El ID del registro es inválido.',
+            ], 400);
+        }
 
         try {
-            DB::connection('oracle_primary')->transaction(function () use ($validated, &$guardados) {
-                foreach ($validated['pensionados'] as $pensionado) {
-                    $numEmpleado = trim((string) $pensionado['numEmpleado']);
-                    $curp = isset($pensionado['curp']) ? strtoupper(trim((string) $pensionado['curp'])) : null;
-                    $rfc = isset($pensionado['rfc']) ? strtoupper(trim((string) $pensionado['rfc'])) : null;
-                    $porcentaje = round((float) $pensionado['porcentaje'], 4);
+            $consultaEmpleado = Register::query()->where('IDREGISTER', $idRegister);
+            $this->filtrarRegistrosPorEnlace($consultaEmpleado);
+            $empleado = $consultaEmpleado->first();
 
-                    $payload = [
-                        'NUMEMPLEADO' => $numEmpleado,
-                        'NOMBRE_PENSIONADO' => trim((string) $pensionado['nombrePensionado']),
-                        'CURP_PENSIONADA' => $curp ?: null,
-                        'RFC_PENSIONADA' => $rfc ?: null,
-                        'PORCENTAJE' => $porcentaje,
-                    ];
+            if (!$empleado) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'No se encontró el registro en la base de datos.',
+                ], 404);
+            }
 
-                    if (!empty($pensionado['nomEmpleado'])) {
-                        $payload['NOMBRE_EMPLEADO'] = trim((string) $pensionado['nomEmpleado']);
-                    }
+            $numeroEmpleado = trim((string) ($empleado->numempleado ?? $empleado->NUMEMPLEADO ?? $idRegister));
+            $origenReg = strtoupper(trim((string) ($empleado->ORIGEN ?? $empleado->origen ?? 'SC')));
 
-                    $existe = DB::connection('oracle_primary')
-                        ->table('pensiones')
-                        ->where('NUMEMPLEADO', $numEmpleado)
-                        ->when($curp, fn ($q) => $q->whereRaw('UPPER(CURP_PENSIONADA) = ?', [$curp]))
-                        ->when(!$curp && $rfc, fn ($q) => $q->whereRaw('UPPER(RFC_PENSIONADA) = ?', [$rfc]))
-                        ->exists();
+            // Consultar nombres limpios desde la fuente (Secretaría o Guardia) igual que en el Excel
+            $nombreDatos = $this->consultarNombresDesdeOrigen($numeroEmpleado, $origenReg);
+            $nombres = trim($nombreDatos['nombre'] ?? '');
+            $paterno = trim($nombreDatos['apellido_paterno'] ?? '');
+            $materno = trim($nombreDatos['apellido_materno'] ?? '');
+            $nombreCompletoTotal = trim("{$nombres} {$paterno} {$materno}");
 
-                    if ($existe) {
-                        DB::connection('oracle_primary')
-                            ->table('pensiones')
-                            ->where('NUMEMPLEADO', $numEmpleado)
-                            ->when($curp, fn ($q) => $q->whereRaw('UPPER(CURP_PENSIONADA) = ?', [$curp]))
-                            ->when(!$curp && $rfc, fn ($q) => $q->whereRaw('UPPER(RFC_PENSIONADA) = ?', [$rfc]))
-                            ->update($payload);
-                    } else {
-                        DB::connection('oracle_primary')
-                            ->table('pensiones')
-                            ->insert($payload);
-                    }
+            if ($nombreCompletoTotal === '') {
+                $nombreCompletoTotal = trim((string) ($empleado->NOMBRECOMPLETO ?? $empleado->nombrecompleto ?? 'N/A'));
+            }
 
-                    $guardados++;
-                }
-            });
+            $pensionados = Pension::where('NUMEMPLEADO', '=', $numeroEmpleado)->get();
 
-            return response()->json([
-                'status' => true,
-                'message' => "Pensionados guardados correctamente: {$guardados}.",
-                'guardados' => $guardados,
-            ]);
+            if ($pensionados->isEmpty() && method_exists($empleado, 'pensionados')) {
+                $pensionados = $empleado->pensionados()->get();
+            }
+
+            // Validar si tiene pensión registrada para asignar la leyenda
+            $leyendaPensionTexto = '';
+            if ($pensionados->isNotEmpty()) {
+                $leyendaPensionTexto = "Persona servidora pública: Se le exhorta a informar a su(s) beneficiaria(os) de pensión alimenticia, que debe(n) de acudir a la sede de su adscripción con la persona enlace, a recoger los vales de despensa que les corresponde, a partir del 04 enero 2027 al 12 de junio del 2027.";
+            }
+
+            $rawImporte = (float) ($empleado->IMPORTE ?? $empleado->importe ?? 0);
+
+            if ($pensionados->isNotEmpty()) {
+                $porcentajeTotal = $pensionados->sum(function ($p) {
+                    return (float) ($p->PORCENTAJE ?? $p->porcentaje ?? 0);
+                });
+
+                $descuento = ($rawImporte * $porcentajeTotal) / 100;
+                $rawImporte = max(0, $rawImporte - $descuento);
+            }
+
+            $empleado->IMPORTE_NETO = $rawImporte;
+
+            $templatePath = storage_path('app/templates/formato_entrega.docx');
+
+            if (!file_exists($templatePath)) {
+                throw new \Exception('La plantilla de Word no existe en el servidor.');
+            }
+
+            $templateProcessor = new TemplateProcessor($templatePath);
+
+            $ahora = now();
+            $templateProcessor->setValue('dia', $ahora->format('d'));
+            $templateProcessor->setValue('mes', $ahora->format('m'));
+            $templateProcessor->setValue('anio', $ahora->format('Y'));
+            $templateProcessor->setValue('hora', $ahora->format('H:i'));
+
+            $importeNeto = $empleado->IMPORTE_NETO;
+            $formatter = new NumeroALetras();
+            $importeEnLetra = $formatter->toMoney($importeNeto, 2, 'PESOS', 'CENTAVOS');
+
+            $templateProcessor->setValue('cuenta', $empleado->CUENTAINICIAL ?? $empleado->cuentaInicial ?? $empleado->cuentainicial ?? 'N/A');
+            $templateProcessor->setValue('importe', number_format($importeNeto, 2, '.', ','));
+            $templateProcessor->setValue('importe_letra', mb_strtoupper($importeEnLetra));
+
+            $templateProcessor->setValue('nombreCompleto', $nombreCompletoTotal);
+            $templateProcessor->setValue('numEmpleado', $numeroEmpleado);
+            $templateProcessor->setValue('nombreBeneficiario', $empleado->NOMBRE_BENEFICIARIO ?? '________________________________________');
+            $templateProcessor->setValue('enlace', $empleado->idenlace ?? 'NOMBRE DEL ENLACE');
+
+            $templateProcessor->setValue('leyenda_pension', $leyendaPensionTexto);
+
+            $rfc = strtoupper(trim((string) ($empleado->rfc ?? $empleado->RFC ?? '')));
+            $templateProcessor->setValue('rfc', $rfc !== '' ? $rfc : 'N/A');
+
+            $charsRfc = str_pad($rfc, 13, ' ', STR_PAD_RIGHT);
+            for ($i = 0; $i < 13; $i++) {
+                $templateProcessor->setValue("r{$i}", $charsRfc[$i]);
+            }
+
+            $fileName = "formato_entrega_{$numeroEmpleado}.docx";
+            $tempFile = storage_path("app/public/{$fileName}");
+
+            $templateProcessor->saveAs($tempFile);
+            $this->registrarMovimiento('Descargó formato de entrega Word', $idRegister);
+
+            return response()->download($tempFile)->deleteFileAfterSend(true);
         } catch (\Throwable $e) {
-            Log::error('Error al guardar pensionados en Oracle: ' . $e->getMessage());
+            Log::error('Error al generar el formato Word de entrega: ' . $e->getMessage(), [
+                'idRegister' => $idRegister
+            ]);
 
             return response()->json([
                 'status' => false,
-                'message' => 'Error al guardar pensionados: ' . $e->getMessage(),
+                'message' => 'Ocurrió un error al generar el documento Word.',
             ], 500);
         }
     }
-
-    private function normalizarDecimal(string $valor, string $delimitadorCsv): ?string
-    {
-        $limpio = trim($valor);
-        if ($limpio === '') {
-            return null;
-        }
-
-        $limpio = preg_replace('/\s+/', '', $limpio);
-
-        if (preg_match('/^[+-]?\d+(?:[.,]\d+)?[eE][+-]?\d+$/', $limpio)) {
-            $limpio = str_replace(',', '.', $limpio);
-            $floatVal = (float) $limpio;
-            return rtrim(rtrim(sprintf('%.10F', $floatVal), '0'), '.');
-        }
-
-        if (preg_match('/^[+-]?\d{1,3}(?:\.\d{3})*,\d+$/', $limpio)) {
-            $limpio = str_replace('.', '', $limpio);
-            return str_replace(',', '.', $limpio);
-        }
-
-        if (preg_match('/^[+-]?\d{1,3}(?:,\d{3})*\.\d+$/', $limpio)) {
-            return str_replace(',', '', $limpio);
-        }
-
-        if ($delimitadorCsv === ';' && preg_match('/^[+-]?\d+,\d+$/', $limpio)) {
-            return str_replace(',', '.', $limpio);
-        }
-
-        return $limpio;
-    }
-
-    public function descargarFormatos($idRegister)
-{
-    if (!$idRegister || $idRegister === 'undefined') {
-        return response()->json([
-            'status' => false,
-            'message' => 'El ID del registro es inválido.',
-        ], 400);
-    }
-
-    try {
-        $consultaEmpleado = Register::query()->where('IDREGISTER', $idRegister);
-        $this->filtrarRegistrosPorEnlace($consultaEmpleado);
-        $empleado = $consultaEmpleado->first();
-
-        if (!$empleado) {
-            return response()->json([
-                'status' => false,
-                'message' => 'No se encontró el registro en la base de datos.',
-            ], 404);
-        }
-
-        $numeroEmpleado = trim((string) ($empleado->numempleado ?? $empleado->NUMEMPLEADO ?? $idRegister));
-        $origenReg = strtoupper(trim((string) ($empleado->ORIGEN ?? $empleado->origen ?? 'SC')));
-
-        // Consultar nombres limpios desde la fuente (Secretaría o Guardia) igual que en el Excel
-        $nombreDatos = $this->consultarNombresDesdeOrigen($numeroEmpleado, $origenReg);
-        $nombres = trim($nombreDatos['nombre'] ?? '');
-        $paterno = trim($nombreDatos['apellido_paterno'] ?? '');
-        $materno = trim($nombreDatos['apellido_materno'] ?? '');
-        $nombreCompletoTotal = trim("{$nombres} {$paterno} {$materno}");
-
-        if ($nombreCompletoTotal === '') {
-            $nombreCompletoTotal = trim((string) ($empleado->NOMBRECOMPLETO ?? $empleado->nombrecompleto ?? 'N/A'));
-        }
-
-        $pensionados = Pension::where('NUMEMPLEADO', '=', $numeroEmpleado)->get();
-
-        if ($pensionados->isEmpty() && method_exists($empleado, 'pensionados')) {
-            $pensionados = $empleado->pensionados()->get();
-        }
-
-        // Validar si tiene pensión registrada para asignar la leyenda
-        $leyendaPensionTexto = '';
-        if ($pensionados->isNotEmpty()) {
-            $leyendaPensionTexto = "Persona servidora pública: Se le exhorta a informar a su(s) beneficiaria(os) de pensión alimenticia, que debe(n) de acudir a la sede de su adscripción con la persona enlace, a recoger los vales de despensa que les corresponde, a partir del 04 enero 2027 al 12 de junio del 2027.";
-        }
-
-        $rawImporte = (float) ($empleado->IMPORTE ?? $empleado->importe ?? 0);
-
-        if ($pensionados->isNotEmpty()) {
-            $porcentajeTotal = $pensionados->sum(function ($p) {
-                return (float) ($p->PORCENTAJE ?? $p->porcentaje ?? 0);
-            });
-
-            $descuento = ($rawImporte * $porcentajeTotal) / 100;
-            $rawImporte = max(0, $rawImporte - $descuento);
-        }
-
-        $empleado->IMPORTE_NETO = $rawImporte;
-
-        $templatePath = storage_path('app/templates/formato_entrega.docx');
-
-        if (!file_exists($templatePath)) {
-            throw new \Exception('La plantilla de Word no existe en el servidor.');
-        }
-
-        $templateProcessor = new TemplateProcessor($templatePath);
-
-        // Fecha y hora de generación (ajusta timezone si lo requieres, ej. Carbon::now('America/Mexico_City'))
-        $ahora = now();
-        $templateProcessor->setValue('dia', $ahora->format('d'));
-        $templateProcessor->setValue('mes', $ahora->format('m'));
-        $templateProcessor->setValue('anio', $ahora->format('Y'));
-        $templateProcessor->setValue('hora', $ahora->format('H:i'));
-
-        $importeNeto = $empleado->IMPORTE_NETO;
-        $formatter = new NumeroALetras();
-        $importeEnLetra = $formatter->toMoney($importeNeto, 2, 'PESOS', 'CENTAVOS');
-
-        $templateProcessor->setValue('cuenta', $empleado->CUENTAINICIAL ?? $empleado->cuentaInicial ?? $empleado->cuentainicial ?? 'N/A');
-        $templateProcessor->setValue('importe', number_format($importeNeto, 2, '.', ','));
-        $templateProcessor->setValue('importe_letra', mb_strtoupper($importeEnLetra));
-
-        $templateProcessor->setValue('nombreCompleto', $nombreCompletoTotal);
-        $templateProcessor->setValue('numEmpleado', $numeroEmpleado);
-        $templateProcessor->setValue('nombreBeneficiario', $empleado->NOMBRE_BENEFICIARIO ?? '________________________________________');
-        $templateProcessor->setValue('enlace', $empleado->idenlace ?? 'NOMBRE DEL ENLACE');
-
-        // Asignar la leyenda condicional a la plantilla
-        $templateProcessor->setValue('leyenda_pension', $leyendaPensionTexto);
-
-        // RFC completo y por carácter (r0..r12)
-        $rfc = strtoupper(trim((string) ($empleado->rfc ?? $empleado->RFC ?? '')));
-        $templateProcessor->setValue('rfc', $rfc !== '' ? $rfc : 'N/A');
-
-        $charsRfc = str_pad($rfc, 13, ' ', STR_PAD_RIGHT);
-        for ($i = 0; $i < 13; $i++) {
-            $templateProcessor->setValue("r{$i}", $charsRfc[$i]);
-        }
-
-        $fileName = "formato_entrega_{$numeroEmpleado}.docx";
-        $tempFile = storage_path("app/public/{$fileName}");
-
-        $templateProcessor->saveAs($tempFile);
-
-        return response()->download($tempFile)->deleteFileAfterSend(true);
-    } catch (\Throwable $e) {
-        Log::error('Error al generar el formato Word de entrega: ' . $e->getMessage(), [
-            'idRegister' => $idRegister
-        ]);
-
-        return response()->json([
-            'status' => false,
-            'message' => 'Ocurrió un error al generar el documento Word.',
-        ], 500);
-    }
-}
 
 
     public function descargarFormatoPensionadoIndividual($idRegister, $idPension)
@@ -935,6 +820,7 @@ public function cargarTarjetas(Request $request)
             $tempFile = storage_path("app/public/{$fileName}");
 
             $templateProcessor->saveAs($tempFile);
+            $this->registrarMovimiento("Descargó formato de pensionado #{$idPension}", $idRegister);
 
             return response()->download($tempFile)->deleteFileAfterSend(true);
         } catch (\Throwable $e) {
@@ -1107,6 +993,8 @@ public function cargarTarjetas(Request $request)
             'must_change_password' => 1,
         ]);
 
+        $this->registrarMovimiento("Creó usuario ({$email})", null);
+
         return response()->json([
             'status' => true,
             'message' => 'El usuario se creó correctamente.',
@@ -1218,6 +1106,8 @@ public function cargarTarjetas(Request $request)
         $db->table('users')
             ->where('ID_USER', $idUsuario)
             ->update($datos);
+
+        $this->registrarMovimiento('Actualizó usuario', $idUsuario);
 
         return response()->json([
             'message' => 'Usuario actualizado correctamente.',
@@ -1407,6 +1297,8 @@ public function cargarTarjetas(Request $request)
 
                 return $array;
             });
+
+            $this->registrarMovimiento("Consultó reporte de registros año {$datos['anio']}");
 
             return response()->json([
                 'status' => true,
@@ -1646,7 +1538,7 @@ public function cargarTarjetas(Request $request)
                     return $tarjeta;
                 }
             );
-
+            $this->registrarMovimiento('Registró tarjeta de reemplazo', $validated['IDREGISTER']);
             return response()->json([
                 'status' => true,
                 'message' => 'Tarjeta de reemplazo registrada correctamente.',
@@ -1684,6 +1576,8 @@ public function cargarTarjetas(Request $request)
             $tarjeta = Card::findOrFail($idCard);
             $tarjeta->idStatus = $validated['idStatus'];
             $tarjeta->save();
+
+            $this->registrarMovimiento('Actualizó estatus de tarjeta', $idCard);
 
             return response()->json([
                 'status' => true,
@@ -1820,7 +1714,7 @@ public function cargarTarjetas(Request $request)
                     'message' => 'No se encontró el registro especificado.',
                 ], 404);
             }
-
+            $this->registrarMovimiento('Guardó observación inicial', $idRegister);
             return response()->json([
                 'status' => true,
                 'message' => 'Observación actualizada correctamente.',
@@ -1853,7 +1747,7 @@ public function cargarTarjetas(Request $request)
                 'idRegister'     => (int) $request->input('idRegister'),
                 'status'         => null,
             ]);
-
+            $this->registrarMovimiento('Guardó documento anexo', (int) $request->input('idRegister'));
             return response()->json([
                 'status'  => true,
                 'message' => 'Documento anexo clasificado y guardado correctamente.',
@@ -1931,7 +1825,7 @@ public function cargarTarjetas(Request $request)
             }
 
             $documento->delete();
-
+            $this->registrarMovimiento("Eliminó documento #{$idDocument}", $documento->idRegister ?? null);
             return response()->json([
                 'status'  => true,
                 'message' => 'Documento eliminado correctamente.',
@@ -2012,7 +1906,7 @@ public function cargarTarjetas(Request $request)
 
         try {
             $persona = \App\Models\Persona::create($validated);
-
+            $this->registrarMovimiento('Registró persona beneficiaria', (int) $validated['idregister']);
             return response()->json([
                 'status'  => true,
                 'message' => 'Persona registrada correctamente.',
@@ -2098,7 +1992,7 @@ public function cargarTarjetas(Request $request)
             $tempFile = storage_path("app/public/{$fileName}");
 
             $templateProcessor->saveAs($tempFile);
-
+            $this->registrarMovimiento("Descargó formato persona #{$idPerson}", $idRegister);
             return response()->download($tempFile)->deleteFileAfterSend(true);
         } catch (\Throwable $e) {
             Log::error('Error al generar formato Word de la persona individual', [
@@ -2234,7 +2128,7 @@ public function cargarTarjetas(Request $request)
                 ->table('documents')
                 ->where('IDDOCUMENT', $idDocument)
                 ->first();
-
+            $this->registrarMovimiento("Actualizó estatus de documento #{$idDocument} a {$nuevoStatus}", $documentoActualizado->IDREGISTER ?? null);
             return response()->json([
                 'status' => true,
                 'message' => 'Estatus del documento actualizado correctamente.',
@@ -2322,7 +2216,7 @@ public function cargarTarjetas(Request $request)
                 'id_typeActa' => (int) $request->input('id_typeActa'),
                 'acta'        => $nombreArchivo,
             ]);
-
+            $this->registrarMovimiento('Guardó acta de usuario', (int) $request->input('id_user'));
             return response()->json([
                 'status'  => true,
                 'message' => 'Acta guardada correctamente.',
@@ -2346,14 +2240,13 @@ public function cargarTarjetas(Request $request)
             }
 
             $acta->delete();
-
+            $this->registrarMovimiento("Eliminó acta de usuario #{$idDocument}", $acta->id_user ?? null);
             return response()->json([
                 'status' => true,
                 'message' => 'Acta eliminada correctamente.',
             ]);
         } catch (\Throwable $e) {
             Log::error('Error al eliminar acta de usuario: ' . $e->getMessage());
-
             return response()->json([
                 'status' => false,
                 'message' => 'Error al eliminar el documento.',
@@ -2486,7 +2379,7 @@ public function cargarTarjetas(Request $request)
                         'UPDATED_AT' => $ahora,
                     ]);
             });
-
+            $this->registrarMovimiento("Marcó dispersión (estatus 5) en {$idsAfectados->count()} registros y {$tarjetasActualizadas} tarjetas");
             return response()->json([
                 'status' => true,
                 'message' => "Se marcaron {$idsAfectados->count()} registro(s) y {$tarjetasActualizadas} tarjeta(s) con estatus 5.",
@@ -2781,6 +2674,8 @@ public function cargarTarjetas(Request $request)
 
             $writer = new \PhpOffice\PhpSpreadsheet\Writer\Xlsx($spreadsheet);
             $writer->save($tempFile);
+
+            $this->registrarMovimiento("Exportó reporte Excel año {$anio}");
 
             return response()->download($tempFile)->deleteFileAfterSend(true);
         } catch (\Throwable $e) {

@@ -11,9 +11,13 @@ use Illuminate\Support\Facades\Validator;
 use Exception;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use App\Traits\LogsMovements;
 
 class CardsController extends Controller
 {
+    use LogsMovements;
+
     public function upload(Request $request)
     {
         $validator = Validator::make($request->all(), [
@@ -67,16 +71,21 @@ class CardsController extends Controller
                 ], 400);
             }
 
+            $this->registrarMovimiento('Cargó tarjetas (CardsController): ' . count($insertedCards) . ' registros');
+
             return response()->json([
                 'message' => '¡Tarjetas cargadas y registradas exitosamente!',
                 'tarjetas' => $insertedCards
             ], 200);
         } catch (Exception $e) {
+            Log::error('Error al cargar tarjetas en CardsController: ' . $e->getMessage());
+
             return response()->json([
                 'message' => 'Ocurrió un error al procesar el archivo: ' . $e->getMessage()
             ], 500);
         }
     }
+
     public function obtenerTarjetasPorAnio(Request $request)
     {
         $request->validate([
@@ -111,6 +120,7 @@ class CardsController extends Controller
             }
 
             $tarjetas = $consultaTarjetas->orderByDesc('c.idCard')->get();
+            $this->registrarMovimiento('Consultó tarjetas por año' . ($anio ? " ({$anio})" : ''));
 
             return response()->json([
                 'status' => true,
@@ -125,6 +135,7 @@ class CardsController extends Controller
             ], 500);
         }
     }
+
     private function filtrarRegistrosPorEnlace($query, string $columna = 'IDENLACE'): void
     {
         $usuario = Auth::user();
